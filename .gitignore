@@ -1,0 +1,17 @@
+.venv/
+BussinessAgent/
+*.egg-info/
+__pycache__/
+/database/chat.sqlite3*
+/.env
+.env.*
+!.env.example
+.pytest_cache/
+.vscode/
+.github/modernize/.runtime/
+*.py[cod]
+*.log
+*.sqlite3*
+*.db
+vision-draft.json
+uploads/

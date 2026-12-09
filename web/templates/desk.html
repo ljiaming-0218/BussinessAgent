@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>商家工作台</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="{{ url_for('static', path='desk.css') }}">
+    <script defer src="{{ url_for('static', path='desk.js') }}"></script>
+    <script defer src="{{ url_for('static', path='desk-catalog.js') }}"></script>
+</head>
+<body>
+    <div class="desk-shell" id="desk-shell">
+    <aside class="desk-rail" id="desk-rail" aria-label="商家运营导航" hidden>
+        <div class="desk-brand"><span class="desk-mark" aria-hidden="true">BA</span><strong>BussinessAgent</strong></div>
+        <p class="rail-label">商家运营</p>
+        <nav class="desk-navigation" aria-label="工作台模块">
+            <button class="rail-button" type="button" id="open-overview" data-desk-view="overview" aria-current="page">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7M5 9v12h5v-6h4v6h5V9"/></svg>运营总览
+            </button>
+            <button class="rail-button" type="button" id="open-catalog" data-desk-view="catalog">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>商品知识库
+            </button>
+            <button class="rail-button" type="button" id="open-inbox" data-desk-view="inbox">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a9 9 0 0 1-9 9 10 10 0 0 1-4-.9l-4 1 1-3.8A9 9 0 1 1 21 11.5Z"/></svg>会话与日志
+            </button>
+            <button class="rail-button" type="button" id="open-settings" data-desk-view="settings">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3h4l.5 2.9 2 .9 2.6-1.4 2 3.4-2.1 1.9v2.6l2.1 1.9-2 3.4-2.6-1.4-2 .9L14 21h-4l-.5-2.9-2-.9-2.6 1.4-2-3.4 2.1-1.9v-2.6L3 8.8l2-3.4 2.6 1.4 2-.9L10 3Z"/><circle cx="12" cy="12" r="3"/></svg>店铺设置
+            </button>
+        </nav>
+    </aside>
+    <div class="desk-content">
+    <header class="topbar">
+        <div class="topbar-content">
+            <span class="login-brand" id="login-brand"><span class="desk-mark" aria-hidden="true">BA</span>BussinessAgent 商家工作台</span>
+            <div class="desk-breadcrumb" id="desk-breadcrumb" hidden><span>商家运营</span><span class="breadcrumb-slash" aria-hidden="true">/</span><strong id="desk-current-page">运营总览</strong></div>
+            <div class="session" id="session" hidden>
+                <span>当前店铺 · <strong id="shop-name"></strong></span>
+                <button id="logout" class="link-button" type="button">退出</button>
+            </div>
+        </div>
+    </header>
+
+    <main>
+        <section class="login-panel" id="login-panel" aria-labelledby="login-heading">
+            <h2 id="login-heading">坐席登录</h2>
+            <form id="login-form">
+                <label for="staff-token">演示坐席令牌</label>
+                <input id="staff-token" type="password" required autocomplete="off" spellcheck="false">
+                <button type="submit" class="button primary" id="login-button">进入工作台</button>
+                <p id="login-status" class="feedback" role="status"></p>
+            </form>
+        </section>
+
+        <div id="workspace" hidden>
+            <p id="desk-alert" class="desk-alert" role="status" hidden></p>
+            <section id="overview-view" aria-labelledby="overview-heading">
+                <div class="page-title"><h1 id="overview-heading">运营总览</h1></div>
+                <section class="overview-panel" aria-label="店铺概况">
+                    <dl class="overview-metrics">
+                        <div><dt>已发布商品</dt><dd id="metric-products">—</dd></div>
+                        <div><dt>会话总数</dt><dd id="metric-conversations">—</dd></div>
+                        <div><dt>待人工</dt><dd id="metric-waiting">—</dd></div>
+                        <div><dt>自动接待</dt><dd id="metric-auto-reply">—</dd></div>
+                    </dl>
+                </section>
+                <section class="overview-panel overview-actions" aria-labelledby="operations-heading">
+                    <h2 id="operations-heading">常用操作</h2>
+                    <button class="button" type="button" data-desk-view="catalog">管理商品知识</button>
+                    <button class="button" type="button" data-desk-view="inbox" data-waiting-only>查看待人工会话</button>
+                    <button class="button" type="button" data-desk-view="settings">管理自动接待</button>
+                </section>
+            </section>
+            <section id="inbox-view" aria-labelledby="inbox-page-heading" hidden>
+            <div class="page-title"><h1 id="inbox-page-heading">会话与日志</h1></div>
+            <div class="workspace">
+                <aside class="inbox" aria-labelledby="inbox-heading">
+                    <div class="inbox-head">
+                        <div class="section-heading">
+                            <h2 id="inbox-heading">会话</h2>
+                            <button class="button small" id="refresh">刷新</button>
+                        </div>
+                        <div class="filters" aria-label="按接待状态筛选" role="group">
+                            <button data-mode="" aria-pressed="true">全部</button>
+                            <button data-mode="auto" aria-pressed="false">自动</button>
+                            <button data-mode="human" aria-pressed="false">人工</button>
+                            <button data-mode="waiting_human" aria-pressed="false">待人工</button>
+                        </div>
+                    </div>
+                    <ul id="conversation-list" class="conversation-list"></ul>
+                    <p id="list-empty" class="empty-text" hidden>当前没有会话</p>
+                    <nav class="pager" aria-label="会话分页" id="pager" hidden>
+                        <button class="button small" id="previous-page">上一页</button>
+                        <button class="button small" id="next-page">下一页</button>
+                    </nav>
+                </aside>
+
+                <section class="conversation" aria-label="当前会话" id="conversation-panel">
+                    <div class="conversation-empty" id="conversation-empty">选择一个会话查看消息</div>
+                    <div class="conversation-active" id="conversation-active" hidden>
+                        <header class="conversation-head">
+                            <div>
+                                <div class="conversation-title">
+                                    <h2 id="customer-name"></h2>
+                                    <span id="conversation-mode" class="badge"></span>
+                                </div>
+                                <p class="subtle" id="conversation-id"></p>
+                            </div>
+                            <button id="reception-action" class="button" hidden></button>
+                        </header>
+                        <div class="transcript" id="transcript" tabindex="0" aria-label="会话消息">
+                            <p id="older-messages" class="empty-text" hidden>仅显示最近 100 条消息</p>
+                            <ol id="messages" class="messages"></ol>
+                            <p id="messages-empty" class="empty-text" hidden>顾客还没有发送消息</p>
+                        </div>
+                        <form id="reply-form" class="composer">
+                            <label for="reply-text">人工回复</label>
+                            <textarea id="reply-text" rows="3" maxlength="2000" placeholder="接管会话后可回复顾客" disabled></textarea>
+                            <div class="composer-footer">
+                                <p id="reply-status" class="feedback" role="status"></p>
+                                <button type="submit" id="send-reply" class="button primary" disabled>发送</button>
+                            </div>
+                        </form>
+                        <p class="composer subtle" id="wechat-handoff-note" hidden>人工回复请在企业微信客服原会话操作。</p>
+                    </div>
+                </section>
+
+                <aside class="sidebar" aria-label="会话详情">
+                    <section class="sidebar-section" aria-labelledby="detail-heading">
+                        <h2 id="detail-heading">会话详情</h2>
+                        <div id="details" hidden>
+                            <dl>
+                                <div><dt>接待状态</dt><dd id="detail-mode"></dd></div>
+                                <div><dt>负责坐席</dt><dd id="detail-agent"></dd></div>
+                            </dl>
+                            <div class="handoff" id="handoff" hidden>
+                                <h3>待人工原因</h3>
+                                <p id="handoff-reason"></p>
+                            </div>
+                            <h3 class="delivery-heading">发送记录</h3>
+                            <ul class="delivery-list" id="deliveries"></ul>
+                            <p class="subtle" id="deliveries-empty" hidden>暂无发送记录</p>
+                        </div>
+                        <p id="details-empty" class="subtle">选择会话后查看</p>
+                    </section>
+                </aside>
+            </div>
+            </section>
+            <section id="settings-view" aria-labelledby="settings-heading" hidden>
+                <div class="page-title"><h1 id="settings-heading">店铺设置</h1></div>
+                <section class="settings-panel" aria-label="自动接待和退货政策">
+                        <label class="toggle-row" for="auto-reply">
+                            <span>自动接待</span>
+                            <input type="checkbox" role="switch" id="auto-reply">
+                        </label>
+                        <p class="feedback" id="toggle-status" role="status"></p>
+                        <form id="policy-form" class="policy-form">
+                            <div class="policy-heading">
+                                <label for="policy-text">退货政策</label>
+                                <span class="subtle" id="policy-version"></span>
+                            </div>
+                            <textarea id="policy-text" rows="5" maxlength="1000" required placeholder="填写退货申请和寄回流程"></textarea>
+                            <div class="policy-actions">
+                                <button type="button" class="button small" id="load-policy" hidden>载入当前版本</button>
+                                <button type="submit" class="button small" id="save-policy">保存政策</button>
+                            </div>
+                            <p class="feedback" id="policy-status" role="status"></p>
+                        </form>
+                </section>
+            </section>
+            <section id="catalog-view" aria-labelledby="catalog-page-heading" hidden>
+                <div class="page-title">
+                    <h1 id="catalog-page-heading">商品知识库</h1>
+                    <button class="button primary" type="button" id="catalog-new">新增商品</button>
+                </div>
+                <div class="catalog-table-panel">
+                    <table class="catalog-table">
+                        <thead><tr><th scope="col">商品名称</th><th scope="col">问答条数</th><th scope="col">发布版本</th><th scope="col">操作</th></tr></thead>
+                        <tbody id="catalog-products"></tbody>
+                    </table>
+                    <p class="empty-text" id="catalog-list-status" role="status" hidden></p>
+                    <nav class="policy-actions" aria-label="商品分页" id="catalog-pager" hidden>
+                        <button class="button small" type="button" id="catalog-previous">上一页</button>
+                        <button class="button small" type="button" id="catalog-next">下一页</button>
+                    </nav>
+                </div>
+                <section class="catalog-editor" id="catalog-editor" aria-labelledby="catalog-heading" hidden>
+                    <div class="section-heading">
+                        <h2 id="catalog-heading">新增商品</h2>
+                        <span class="subtle" id="catalog-version"></span>
+                    </div>
+                    <form id="catalog-form">
+                        <div class="catalog-source">
+                            <label>商品链接<input id="catalog-url" type="url" maxlength="2083" required></label>
+                            <label>微信小店商品 ID（可选）<input id="catalog-wechat-id" inputmode="numeric" pattern="[1-9][0-9]{0,19}"></label>
+                            <label>商品名称<input id="catalog-title" minlength="2" maxlength="100" required></label>
+                        </div>
+                        <div><button class="link-button catalog-import" type="button" id="catalog-import">从微信小店读取</button></div>
+                        <div class="catalog-body">
+                            <label class="catalog-material">商品资料<textarea id="catalog-source-text" rows="9" maxlength="2000" placeholder="每行填写一条已确认的规格或说明，例如：净重 420 克。"></textarea></label>
+                            <section class="catalog-faq" aria-labelledby="catalog-faq-heading">
+                                <div class="section-heading"><h3 id="catalog-faq-heading">商品问答</h3><button class="button ai-button" type="button" id="catalog-generate">AI 生成问答</button></div>
+                                <div id="catalog-facts"></div>
+                                <button class="button catalog-add" type="button" id="catalog-add-fact">添加问答</button>
+                            </section>
+                        </div>
+                        <div class="catalog-footer"><button class="button" type="submit">预览</button><button class="button primary" type="button" id="catalog-publish" disabled>发布资料</button></div>
+                    </form>
+                    <section class="catalog-preview" id="catalog-preview" aria-label="发布预览" hidden>
+                        <h3>发布预览</h3>
+                        <div id="catalog-preview-content"></div>
+                    </section>
+                    <p class="feedback" id="catalog-status" role="status"></p>
+                </section>
+            </section>
+            <template id="catalog-fact-template">
+                <div class="catalog-fact">
+                    <label class="fact-question-label">问题<input class="fact-question" type="text" maxlength="120"></label>
+                    <label>关键词<input class="fact-aliases" type="text" placeholder="例如 重量、多重" maxlength="609" required></label>
+                    <label>回复内容<textarea class="fact-text" rows="2" maxlength="480" required></textarea></label>
+                    <button class="catalog-remove" type="button" data-remove-fact aria-label="移除问答">
+                        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M8 5V3h4v2M5 5l1 12h8l1-12M8 8v6m4-6v6"/></svg>
+                    </button>
+                </div>
+            </template>
+        </div>
+    </main>
+    </div>
+    </div>
+</body>
+</html>

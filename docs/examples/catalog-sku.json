@@ -1,0 +1,59 @@
+{
+  "source_url": "https://shop.example/p1-storage-box",
+  "title": "P1演示收纳盒",
+  "source_text": "仅供联调的示例资料，不代表真实商品参数。",
+  "facts": [{"aliases": ["材质"], "text": "PET 材质"}],
+  "expected_version": 0,
+  "skus": [
+    {
+      "sku_id": "small",
+      "name": "小号单个装",
+      "color": "透明",
+      "pack_count": 1,
+      "price_fen": 1990,
+      "outer_cm": {"length": "25", "width": "18", "height": "12"},
+      "inner_cm": {"length": "23", "width": "16", "height": "11"},
+      "capacity_ml": "4000",
+      "load_kg": "3",
+      "material": "PET",
+      "temperature_min_c": "-10",
+      "temperature_max_c": "60",
+      "microwave_safe": false,
+      "dishwasher_safe": false,
+      "usage_scenarios": ["厨房收纳"]
+    },
+    {
+      "sku_id": "large",
+      "name": "大号单个装",
+      "color": "透明",
+      "pack_count": 1,
+      "price_fen": 2990,
+      "outer_cm": {"length": "35", "width": "22.5", "height": "18"},
+      "inner_cm": {"length": "33", "width": "21", "height": "17"},
+      "capacity_ml": "12000",
+      "load_kg": "5",
+      "material": "PET"
+    }
+  ],
+  "trade_rules": {
+    "condition": "new_unopened",
+    "free_shipping": true,
+    "base_shipping_fen": 0,
+    "courier": "中通",
+    "dispatch_cutoff": "16:30",
+    "regional_shipping": [
+      {"region": "新疆", "action": "surcharge", "surcharge_fen": 1000},
+      {"region": "西藏", "action": "no_delivery"}
+    ],
+    "bargain": {
+      "mode": "rules",
+      "minimum_prices": [
+        {"sku_id": "small", "minimum_price_fen": 1700},
+        {"sku_id": "large", "minimum_price_fen": 2500}
+      ],
+      "quantity_discounts": [
+        {"sku_id": "large", "min_quantity": 3, "unit_price_fen": 2700}
+      ]
+    }
+  }
+}

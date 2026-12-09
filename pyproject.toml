@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bussiness-agent"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi", "jinja2", "langgraph>=1,<2", "openai>=1.60,<3", "psycopg[binary]>=3.2,<4",
+    "psycopg-pool>=3.2,<4", "pydantic>=2", "python-dotenv", "uvicorn",
+    "pillow>=11,<13", "python-multipart>=0.0.20,<1",
+]
+
+[project.optional-dependencies]
+dev = ["httpx", "pytest"]
+wechat-kf = ["cryptography>=44"]
+
+[tool.setuptools.packages.find]
+include = ["server", "routes", "schemas", "agent", "database", "memory"]
+namespaces = false
+
+[tool.setuptools.package-data]
+agent = ["prompts/*.md"]
