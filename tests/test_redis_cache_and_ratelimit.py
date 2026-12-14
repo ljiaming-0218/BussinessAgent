@@ -1,7 +1,11 @@
+import asyncio
+import os
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from redis import asyncio as aioredis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from database.redis_cache import RedisCache
@@ -32,17 +36,15 @@ class FakeAsyncRedis:
         self.ttls.pop(key, None)
         return 1 if self.store.pop(key, None) is not None else 0
 
-    async def incr(self, key: str) -> int:
+    async def eval(self, script: str, numkeys: int, key: str, window: int) -> list[int]:
+        assert numkeys == 1 and "INCR" in script and "EXPIRE" in script
         val = int(self.store.get(key, "0")) + 1
         self.store[key] = str(val)
-        return val
-
-    async def expire(self, key: str, seconds: int) -> bool:
-        self.ttls[key] = seconds
-        return True
-
-    async def ttl(self, key: str) -> int:
-        return self.ttls.get(key, -1)
+        ttl = self.ttls.get(key, -1)
+        if val == 1 or ttl < 0:
+            self.ttls[key] = int(window)
+            ttl = int(window)
+        return [val, ttl]
 
     async def aclose(self) -> None:
         return None
@@ -60,13 +62,7 @@ class FailingAsyncRedis:
     async def delete(self, key: str):
         raise RedisConnectionError("Redis unavailable")
 
-    async def incr(self, key: str):
-        raise RedisConnectionError("Redis unavailable")
-
-    async def expire(self, key: str, seconds: int):
-        raise RedisConnectionError("Redis unavailable")
-
-    async def ttl(self, key: str):
+    async def eval(self, script: str, numkeys: int, *args):
         raise RedisConnectionError("Redis unavailable")
 
     async def aclose(self) -> None:
@@ -210,3 +206,61 @@ def test_redis_outage_gracefully_degrades_to_pg() -> None:
     assert m2.status_code == 201
     assert repo.read_calls == 1
     assert service.inbound_calls == 2
+
+
+def test_real_docker_redis_lua_rate_limit_and_cache_smoke() -> None:
+    """Real Redis smoke test verifying Lua EVAL atomicity, TTL healing, and Cache-Aside."""
+    redis_url = os.getenv("BUSSINESS_AGENT_REDIS_URL", "redis://127.0.0.1:6379/0").strip()
+    if not redis_url:
+        pytest.skip("BUSSINESS_AGENT_REDIS_URL is empty")
+
+    async def _run() -> None:
+        client = aioredis.from_url(
+            redis_url,
+            encoding="utf-8",
+            decode_responses=True,
+            socket_connect_timeout=1.5,
+            socket_timeout=1.5,
+        )
+        try:
+            await client.ping()
+        except Exception as exc:
+            await client.aclose()
+            pytest.skip(f"Local Docker Redis not reachable at {redis_url}: {type(exc).__name__}")
+
+        shop_id = f"smoke-shop-{uuid4().hex[:8]}"
+        customer_id = f"smoke-cust-{uuid4().hex[:8]}"
+        cache = RedisCache(client, settings_ttl_seconds=30, rate_limit_max=2, rate_limit_window_seconds=15)
+        settings_key = cache.desk_settings_key(shop_id)
+        rl_key = cache.inbound_rate_limit_key(shop_id, customer_id)
+        try:
+            # 1. Cache-Aside round trip + invalidation
+            assert await cache.get_desk_settings(shop_id) is None
+            await cache.set_desk_settings(shop_id, {"auto_reply": True, "return_policy": "7天无理由", "policy_version": 1})
+            assert await cache.get_desk_settings(shop_id) == {
+                "auto_reply": True, "return_policy": "7天无理由", "policy_version": 1,
+            }
+            await cache.invalidate_desk_settings(shop_id)
+            assert await cache.get_desk_settings(shop_id) is None
+
+            # 2. Atomic Lua rate limit sets TTL on first hit and blocks on 3rd hit
+            assert await cache.check_inbound_rate_limit(shop_id, customer_id) == (True, 0)
+            ttl_after_first = await client.ttl(rl_key)
+            assert 0 < ttl_after_first <= 15
+            assert await cache.check_inbound_rate_limit(shop_id, customer_id) == (True, 0)
+            allowed, retry_after = await cache.check_inbound_rate_limit(shop_id, customer_id)
+            assert allowed is False
+            assert 0 < retry_after <= 15
+
+            # 3. TTL self-healing: even if a key lost its TTL (PERSIST), Lua restores EXPIRE atomically
+            await client.persist(rl_key)
+            assert await client.ttl(rl_key) == -1
+            allowed2, retry_after2 = await cache.check_inbound_rate_limit(shop_id, customer_id)
+            assert allowed2 is False
+            assert 0 < retry_after2 <= 15
+            assert 0 < await client.ttl(rl_key) <= 15
+        finally:
+            await client.delete(settings_key, rl_key)
+            await cache.aclose()
+
+    asyncio.run(_run())

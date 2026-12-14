@@ -14,6 +14,19 @@ DEFAULT_SETTINGS_TTL_SECONDS = 300
 DEFAULT_RATE_LIMIT_MAX_REQUESTS = 20
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60
 
+# Atomic fixed-window counter: avoids permanent keys if a client crashes between INCR and EXPIRE,
+# and self-heals any existing key whose TTL was lost (ttl < 0).
+_RATE_LIMIT_LUA = """
+local current = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+local window = tonumber(ARGV[1])
+if current == 1 or ttl < 0 then
+    redis.call('EXPIRE', KEYS[1], window)
+    ttl = window
+end
+return {current, ttl}
+"""
+
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
     raw = getenv(name, "").strip()
@@ -101,20 +114,19 @@ class RedisCache:
             logger.warning("Redis invalidate_desk_settings skipped: %s", type(exc).__name__)
 
     async def check_inbound_rate_limit(self, shop_id: str, customer_id: str) -> tuple[bool, int]:
-        """Return (allowed, retry_after_seconds). Fail-open when Redis is unavailable."""
+        """Return (allowed, retry_after_seconds) using an atomic Lua script. Fail-open on Redis errors."""
         if self._client is None:
             return True, 0
         key = self.inbound_rate_limit_key(shop_id, customer_id)
         try:
-            count = int(await self._client.incr(key))
-            if count == 1:
-                await self._client.expire(key, self._rate_limit_window)
+            result = await self._client.eval(_RATE_LIMIT_LUA, 1, key, self._rate_limit_window)
+            count = int(result[0])
+            ttl = int(result[1])
             if count > self._rate_limit_max:
-                ttl = int(await self._client.ttl(key))
                 retry_after = ttl if ttl > 0 else self._rate_limit_window
                 return False, retry_after
             return True, 0
-        except (RedisError, OSError, TimeoutError, ValueError) as exc:
+        except (RedisError, OSError, TimeoutError, ValueError, TypeError, IndexError) as exc:
             logger.warning("Redis rate_limit degraded (fail-open): %s", type(exc).__name__)
             return True, 0
 
