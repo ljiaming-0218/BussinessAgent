@@ -14,6 +14,7 @@ from fastapi.templating import Jinja2Templates
 
 from agent.graph import AgentLimits
 from agent.model_client import ModelConfigurationError, OpenAICompatibleModel
+from database.redis_cache import RedisCache
 from database.repository import ConversationRepository
 from routes.auth import router as auth_router
 from routes.conversations import router as conversations_router
@@ -68,12 +69,14 @@ async def lifespan(app: FastAPI):
     app.state.widget_sites = load_widget_sites(getenv("BUSSINESS_AGENT_WIDGET_SITES", ""))
 
     repository = ConversationRepository(database_url)
+    redis_cache = RedisCache.from_env()
     model = None
     vision_model = None
     stop = asyncio.Event()
     workers: list[asyncio.Task[None]] = []
     try:
         await run_in_threadpool(repository.initialize)
+        app.state.redis_cache = redis_cache
         model_enabled = getenv("BUSSINESS_AGENT_ENABLE_MODEL", "false").strip().lower() in ("true", "1")
         agent_limits = AgentLimits.from_env() if model_enabled else AgentLimits()
         model = OpenAICompatibleModel.from_env(limits=agent_limits) if model_enabled else None
@@ -117,6 +120,7 @@ async def lifespan(app: FastAPI):
                 if vision_model is not None:
                     await vision_model.aclose()
             finally:
+                await redis_cache.aclose()
                 await run_in_threadpool(repository.close)
 
 

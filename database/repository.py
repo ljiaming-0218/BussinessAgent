@@ -1686,6 +1686,16 @@ class ConversationRepository:
         with self._connect() as connection:
             return drafts.promote_draft_to_catalog(connection, shop_id, agent_id, draft_id, payload)
 
+    def read_conversation_rate_limit_identity(self, conversation_id: UUID) -> tuple[str, str] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT shop_id, customer_id FROM conversation_customers WHERE conversation_id = %s",
+                (conversation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return row["shop_id"], row["customer_id"]
+
     def list_messages(self, conversation_id: UUID, *, widget_token_hash: bytes | None = None) -> list[MessageRecord]:
         with self._connect() as connection:
             self._require_conversation(connection, conversation_id)

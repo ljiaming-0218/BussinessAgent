@@ -3,6 +3,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, ValidationError
 
 from agent.catalog_faq import FAQResponseError, FAQSourceError, generate_catalog_faq
@@ -94,8 +95,15 @@ class ReturnPolicyUpdate(BaseModel):
 
 
 @router.get("/desk/settings")
-def get_desk_settings(request: Request, staff: Staff) -> DeskSettings:
-    settings = request.app.state.conversation_repository.read_desk_settings(staff.shop_id)
+async def get_desk_settings(request: Request, staff: Staff) -> DeskSettings:
+    cache = getattr(request.app.state, "redis_cache", None)
+    settings = await cache.get_desk_settings(staff.shop_id) if cache is not None else None
+    if settings is None:
+        settings = await run_in_threadpool(
+            request.app.state.conversation_repository.read_desk_settings, staff.shop_id,
+        )
+        if cache is not None:
+            await cache.set_desk_settings(staff.shop_id, settings)
     return DeskSettings(shop_id=staff.shop_id, agent_id=staff.agent_id, **settings)
 
 
@@ -123,10 +131,15 @@ def get_desk_conversation(conversation_id: UUID, request: Request, staff: Staff)
 
 
 @router.patch("/shops/{shop_id}/auto-reply")
-def set_shop_auto_reply(shop_id: str, payload: AutoReplyUpdate, request: Request, staff: Staff) -> AutoReplyUpdate:
+async def set_shop_auto_reply(shop_id: str, payload: AutoReplyUpdate, request: Request, staff: Staff) -> AutoReplyUpdate:
     if shop_id != staff.shop_id:
         raise HTTPException(status_code=404, detail="Shop not found")
-    request.app.state.conversation_repository.set_shop_auto_reply(shop_id, payload.enabled)
+    await run_in_threadpool(
+        request.app.state.conversation_repository.set_shop_auto_reply, shop_id, payload.enabled,
+    )
+    cache = getattr(request.app.state, "redis_cache", None)
+    if cache is not None:
+        await cache.invalidate_desk_settings(shop_id)
     return payload
 
 
@@ -136,13 +149,17 @@ class SavedReturnPolicy(BaseModel):
 
 
 @router.post("/knowledge")
-def save_return_policy(payload: ReturnPolicyUpdate, request: Request, staff: Staff) -> SavedReturnPolicy:
+async def save_return_policy(payload: ReturnPolicyUpdate, request: Request, staff: Staff) -> SavedReturnPolicy:
     try:
-        version = request.app.state.conversation_repository.save_return_policy(
+        version = await run_in_threadpool(
+            request.app.state.conversation_repository.save_return_policy,
             staff.shop_id, staff.agent_id, payload.text, payload.expected_version,
         )
     except PolicyVersionConflictError as error:
         raise HTTPException(status_code=409, detail="Shop return policy version changed") from error
+    cache = getattr(request.app.state, "redis_cache", None)
+    if cache is not None:
+        await cache.invalidate_desk_settings(staff.shop_id)
     return SavedReturnPolicy(text=payload.text, version=version)
 
 

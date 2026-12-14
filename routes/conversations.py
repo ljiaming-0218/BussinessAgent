@@ -2,6 +2,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 
 from database.repository import (
     ConversationAlreadyTakenError,
@@ -105,7 +106,7 @@ def resume_auto(
     "/conversations/{conversation_id}/messages",
     status_code=status.HTTP_201_CREATED,
 )
-def post_message(
+async def post_message(
     conversation_id: UUID, payload: MessageCreate, request: Request, widget_token: WidgetToken,
 ) -> MessageAccepted:
     if widget_token is not None and (
@@ -113,8 +114,24 @@ def post_message(
         or "\x00" in payload.text or "\x00" in payload.client_message_id
     ):
         raise HTTPException(status_code=422, detail="Invalid widget message length or text")
+    cache = getattr(request.app.state, "redis_cache", None)
+    if cache is not None:
+        identity = await run_in_threadpool(
+            request.app.state.conversation_repository.read_conversation_rate_limit_identity,
+            conversation_id,
+        )
+        if identity is not None:
+            shop_id, customer_id = identity
+            allowed, retry_after = await cache.check_inbound_rate_limit(shop_id, customer_id)
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many messages; please slow down",
+                    headers={"Retry-After": str(retry_after)},
+                )
     try:
-        message_id = request.app.state.conversation_service.record_inbound_message(
+        message_id = await run_in_threadpool(
+            request.app.state.conversation_service.record_inbound_message,
             conversation_id=conversation_id,
             client_message_id=payload.client_message_id,
             text=payload.text,
