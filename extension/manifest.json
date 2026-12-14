@@ -1,0 +1,95 @@
+{
+  "manifest_version": 3,
+  "name": "BusinessAgent · 电商导购 Copilot 与便携上架助手",
+  "version": "0.2.0",
+  "description": "1688/淘宝/闲鱼商品采集草稿箱、闲鱼发布页一键回填、本店商品隔离入库与 IM 实时 Copilot 导购",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://www.goofish.com/*",
+    "https://*.goofish.com/*",
+    "https://2.taobao.com/*",
+    "https://detail.1688.com/*",
+    "https://item.taobao.com/*",
+    "https://detail.tmall.com/*",
+    "https://*.alicdn.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "BussinessAgent Copilot",
+    "default_popup": "popup/popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.goofish.com/im*",
+        "https://*.goofish.com/im*"
+      ],
+      "js": [
+        "content/network-hook.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.goofish.com/im*",
+        "https://*.goofish.com/im*"
+      ],
+      "js": [
+        "shared/guardrails.js",
+        "content/im-copilot.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.goofish.com/item*",
+        "https://*.goofish.com/item*",
+        "https://2.taobao.com/item*",
+        "https://detail.1688.com/offer/*",
+        "https://item.taobao.com/item.htm*",
+        "https://detail.tmall.com/item.htm*"
+      ],
+      "js": [
+        "content/network-hook.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.goofish.com/item*",
+        "https://*.goofish.com/item*",
+        "https://2.taobao.com/item*",
+        "https://detail.1688.com/offer/*",
+        "https://item.taobao.com/item.htm*",
+        "https://detail.tmall.com/item.htm*"
+      ],
+      "js": [
+        "shared/product-parser.js",
+        "content/product-capture.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.goofish.com/publish*",
+        "https://*.goofish.com/publish*"
+      ],
+      "js": [
+        "shared/product-parser.js",
+        "content/publish-autofill.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

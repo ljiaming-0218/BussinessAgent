@@ -10,9 +10,8 @@ from agent.graph import AgentLimits
 from agent.model_client import ModelConfigurationError, OpenAICompatibleModel
 from database.catalog import CatalogVersionConflictError
 from database.repository import ConversationNotFoundError, PolicyVersionConflictError, ReceptionMode
-from schemas.catalog import CatalogDraft, CatalogFact, CatalogFAQRequest, CatalogProduct, CatalogPublish, CatalogSource
+from schemas.catalog import CatalogFact, CatalogFAQRequest, CatalogProduct, CatalogPublish
 from schemas.messages import DeliveryStatus, MessageSource
-from server.catalog_import import CatalogImportError, CatalogImportUnavailable, import_wechat_product
 from server.staff import DemoStaff, require_demo_staff
 
 
@@ -34,7 +33,7 @@ class DeskConversation(BaseModel):
     handoff_reason: str | None
     latest_text: str | None
     latest_at: datetime | None
-    channel: Literal["local", "wechat_kf"]
+    channel: Literal["local"]
 
 
 class DeskList(BaseModel):
@@ -152,11 +151,6 @@ class CatalogList(BaseModel):
     has_more: bool
 
 
-class CatalogPreview(BaseModel):
-    draft: CatalogDraft
-    expected_version: int
-
-
 class CatalogFAQResult(BaseModel):
     facts: list[CatalogFact]
 
@@ -168,31 +162,6 @@ def get_catalog(
 ) -> CatalogList:
     products = request.app.state.conversation_repository.list_catalog_products(staff.shop_id, limit + 1, offset)
     return CatalogList(items=products[:limit], has_more=len(products) > limit)
-
-
-@router.post("/desk/products/preview")
-def preview_catalog_import(source: CatalogSource, request: Request, staff: Staff) -> CatalogPreview:
-    if source.wechat_product_id is None:
-        raise HTTPException(status_code=422, detail="A WeChat Shop product ID is required")
-    try:
-        draft = import_wechat_product(staff.shop_id, source)
-    except CatalogImportUnavailable as error:
-        raise HTTPException(status_code=503, detail="WeChat Shop catalog import is not configured") from error
-    except CatalogImportError as error:
-        raise HTTPException(status_code=502, detail="The platform could not return this product") from error
-    current = request.app.state.conversation_repository.find_catalog_product(staff.shop_id, source)
-    if current is None:
-        return CatalogPreview(draft=draft, expected_version=0)
-    # Keep the merchant's existing answers when the platform returns the same attributes.
-    manual_facts = [fact for fact in current.facts if not fact.imported]
-    used = {alias.casefold() for fact in manual_facts for alias in fact.aliases}
-    extra = [fact for fact in draft.facts if used.isdisjoint(alias.casefold() for alias in fact.aliases)]
-    return CatalogPreview(
-        draft=CatalogDraft(source_url=draft.source_url, wechat_product_id=draft.wechat_product_id, title=draft.title,
-                           source_text=draft.source_text or current.source_text, facts=(manual_facts + extra)[:20],
-                           skus=current.skus, trade_rules=current.trade_rules),
-        expected_version=current.version,
-    )
 
 
 @router.post("/desk/products/generate-faq")

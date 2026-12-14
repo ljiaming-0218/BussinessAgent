@@ -1,14 +1,12 @@
 from hashlib import sha256
 from decimal import Decimal
 from typing import Annotated, Literal, Self
-from urllib.parse import parse_qs
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StrictBool, StringConstraints, model_validator
 
 
 CatalogAlias = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60, pattern=r"^[^\x00]+$")]
-PlatformProductID = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,19}$")]
 ProductTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100, pattern=r"^[^\x00]+$")]
 ProductSourceText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000, pattern=r"^[^\x00]*$")]
 CatalogQuestion = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120, pattern=r"^[^\x00]+$")]
@@ -163,19 +161,11 @@ class CatalogSource(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source_url: HttpUrl
-    wechat_product_id: PlatformProductID | None = None
 
     @model_validator(mode="after")
     def validate_source(self) -> Self:
         if self.source_url.username is not None or self.source_url.password is not None:
             raise ValueError("The product link must not contain credentials")
-        if self.wechat_product_id is not None:
-            host = self.source_url.host or ""
-            if self.source_url.scheme != "https" or not (host == "weixin.qq.com" or host.endswith(".weixin.qq.com")):
-                raise ValueError("A WeChat Shop product ID requires a WeChat product link")
-            link_ids = parse_qs(self.source_url.query or "").get("product_id")
-            if link_ids is not None and link_ids != [self.wechat_product_id]:
-                raise ValueError("The product ID does not match the link")
         return self
 
     @property
@@ -184,8 +174,6 @@ class CatalogSource(BaseModel):
 
     @property
     def product_key(self) -> str:
-        if self.wechat_product_id is not None:
-            return f"wechat-shop:{self.wechat_product_id}"
         return f"url:{sha256(self.canonical_url.encode()).hexdigest()}"
 
 

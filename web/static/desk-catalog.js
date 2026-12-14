@@ -1,7 +1,7 @@
 "use strict";
 
 const catalogLimit = 20;
-const catalogInputs = ["catalog-url", "catalog-wechat-id"];
+const catalogInputs = ["catalog-url"];
 let catalogOffset = 0;
 let catalogVersion = 0;
 let catalogProductId = null;
@@ -35,10 +35,10 @@ function setCatalogEditor(item = null, version = item?.version ?? 0) {
     catalogProductId = item?.product_id ?? null;
     byId("catalog-form").reset();
     byId("catalog-url").value = item?.source_url ?? "";
-    byId("catalog-wechat-id").value = item?.wechat_product_id ?? "";
     for (const id of catalogInputs) byId(id).readOnly = version > 0;
     byId("catalog-title").value = item?.title ?? "";
     byId("catalog-source-text").value = item?.source_text ?? "";
+    catalogSetStructured(item);
     byId("catalog-heading").textContent = version ? "编辑商品" : "新增商品";
     byId("catalog-version").textContent = version ? `已发布 V${version}` : "";
     byId("catalog-facts").replaceChildren();
@@ -54,14 +54,17 @@ function setCatalogEditor(item = null, version = item?.version ?? 0) {
 
 function lockCatalog(busy) {
     catalogBusy = busy;
-    for (const control of byId("catalog-view").querySelectorAll("button, input, textarea")) {
+    for (const control of byId("catalog-view").querySelectorAll("button, input, textarea, select")) {
         if (control.matches("#catalog-previous, #catalog-next")) continue;
         control.disabled = busy;
     }
     byId("catalog-publish").disabled = busy || !catalogPayload;
+    byId("catalog-batch-publish").disabled = busy || !catalogBatchDraft?.can_publish;
 }
 
 function resetCatalog() {
+    clearCatalogBatch();
+    byId("catalog-batch-file").value = "";
     catalogListRequest += 1;
     catalogOffset = 0;
     byId("catalog-products").replaceChildren();
@@ -114,7 +117,6 @@ async function loadCatalog() {
 function catalogSource() {
     return {
         source_url: byId("catalog-url").value.trim(),
-        wechat_product_id: byId("catalog-wechat-id").value.trim() || null,
     };
 }
 
@@ -152,29 +154,8 @@ byId("catalog-form").addEventListener("input", (event) => {
             showStatus("catalog-status", "资料已变更，可以重新生成问答。");
         }
     }
+    if (["catalog-url", "catalog-title", "catalog-vision-files", "catalog-vision-urls"].includes(event.target.id)) clearCatalogVision();
     clearCatalogPreview();
-});
-
-byId("catalog-import").addEventListener("click", async () => {
-    if (!byId("catalog-url").reportValidity() || !byId("catalog-wechat-id").reportValidity()) return;
-    const source = catalogSource();
-    const productId = source.wechat_product_id ?? new URL(source.source_url).searchParams.get("product_id");
-    if (!productId) return showStatus("catalog-status", "请填写微信小店商品 ID，或手动录入商品资料。", true);
-    const requestSession = session;
-    lockCatalog(true);
-    showStatus("catalog-status", "正在读取商品…");
-    try {
-        const result = await api("/desk/products/preview", "POST", {...source, wechat_product_id: productId});
-        setCatalogEditor(result.draft, result.expected_version);
-        showStatus("catalog-status", "已读取商品，请核对并补充问答，再点击预览。");
-    } catch (error) {
-        if (requestSession === session) {
-            const message = error.status === 503 ? "当前店铺未配置微信小店商品读取权限，可手动录入。" : errorText(error);
-            showStatus("catalog-status", message, true);
-        }
-    } finally {
-        if (requestSession === session) lockCatalog(false);
-    }
 });
 
 function readCatalogFact(row) {
@@ -218,19 +199,30 @@ byId("catalog-generate").addEventListener("click", async () => {
     }
 });
 
-byId("catalog-form").addEventListener("submit", (event) => {
+byId("catalog-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     if (catalogBusy) return;
     const facts = [...byId("catalog-facts").children].map(readCatalogFact);
     if (!facts.length || facts.some((fact) => !fact.text || !fact.aliases.length || fact.aliases.length > 10 || fact.aliases.some((word) => word.length > 60))) {
         return showStatus("catalog-status", "每条问答需要回复内容和 1 至 10 个关键词。", true);
     }
-    catalogPayload = {...catalogSource(), title: byId("catalog-title").value.trim(),
-        source_text: byId("catalog-source-text").value.trim(), facts, expected_version: catalogVersion};
+    const requestSession = session;
+    clearCatalogPreview();
+    try {
+        const candidate = {...catalogSource(), title: byId("catalog-title").value.trim(),
+            source_text: byId("catalog-source-text").value.trim(), facts, expected_version: catalogVersion,
+            ...catalogReadStructured()};
+        lockCatalog(true);
+        catalogPayload = await api("/desk/products/validate", "POST", candidate);
+    } catch (error) {
+        if (requestSession === session) showStatus("catalog-status", typeof error.detail === "string" ? error.detail : error.status === 422 ? "规格或交易规则有误，请检查编号、价格、尺寸与议价关联。" : error.message, true);
+        return;
+    } finally { if (requestSession === session) lockCatalog(false); }
+    if (requestSession !== session) return;
     const list = element("ul");
     for (const fact of facts) list.append(element("li", "", `${fact.question ?? fact.aliases.join("、")} ${fact.text}`));
     byId("catalog-preview-content").replaceChildren(
-        element("strong", "", catalogPayload.title), element("p", "subtle", catalogPayload.source_url), list,
+        element("strong", "", catalogPayload.title), element("p", "subtle", catalogPayload.source_url), structuredSummary(catalogPayload), list,
     );
     byId("catalog-preview").hidden = false;
     byId("catalog-publish").disabled = false;

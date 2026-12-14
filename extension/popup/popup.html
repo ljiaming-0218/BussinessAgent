@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>BussinessAgent Copilot</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="head">
+    <div class="brand">
+      <span class="mark">BA</span>
+      <div>
+        <h1>闲鱼日百 Copilot</h1>
+        <p id="conn-status" class="muted">正在检测服务连接…</p>
+      </div>
+    </div>
+    <button id="open-desk" class="link-btn" type="button">打开工作台</button>
+  </header>
+
+  <main class="body">
+    <section class="card">
+      <label class="field">
+        <span>后端服务地址</span>
+        <div class="row">
+          <input id="api-base" type="url" placeholder="http://127.0.0.1:8001">
+          <button id="save-base" class="btn" type="button">保存</button>
+        </div>
+      </label>
+    </section>
+
+    <section class="card" id="auth-logged-out">
+      <h2>坐席登录</h2>
+      <form id="login-form" class="stack">
+        <label class="field"><span>账号</span><input id="username" type="text" placeholder="admin" required></label>
+        <label class="field"><span>密码</span><input id="password" type="password" placeholder="请输入密码" required></label>
+        <button id="login-btn" class="btn primary" type="submit">登录</button>
+      </form>
+      <details class="token-box">
+        <summary>使用 Bearer 令牌连接</summary>
+        <div class="row">
+          <input id="bearer-token" type="password" placeholder="粘贴开发令牌">
+          <button id="save-token" class="btn" type="button">保存</button>
+        </div>
+      </details>
+      <p id="auth-feedback" class="feedback"></p>
+    </section>
+
+    <section class="card" id="auth-logged-in" hidden>
+      <div class="row between">
+        <div>
+          <strong id="staff-name"></strong>
+          <div class="muted" id="shop-id"></div>
+        </div>
+        <button id="logout-btn" class="link-btn" type="button">退出</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>运行模式</h2>
+      <div class="mode-group" role="radiogroup" aria-label="运行模式">
+        <label><input type="radio" name="mode" value="copilot" checked><span>Copilot 辅助（推荐）</span></label>
+        <label><input type="radio" name="mode" value="auto"><span>Auto 纯参数托管</span></label>
+        <label><input type="radio" name="mode" value="shadow"><span>Shadow 静默评测</span></label>
+      </div>
+      <div class="guard-options">
+        <label class="check"><input id="auto-night-only" type="checkbox"><span>仅夜间时段允许 Auto（22:00 - 09:00）</span></label>
+        <label class="check"><input id="auto-allow-bargain" type="checkbox"><span>允许按议价底线自动回复砍价</span></label>
+      </div>
+      <p id="mode-feedback" class="feedback"></p>
+    </section>
+
+    <section class="card">
+      <h2>本店卖家白名单</h2>
+      <p class="muted">仅白名单内的闲鱼商品允许直接入客服知识库；其他商品与 1688/淘宝商品只能存为待上架草稿。</p>
+      <div id="seller-list" class="stack"></div>
+    </section>
+  </main>
+
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

@@ -13,18 +13,20 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from agent.graph import AgentLimits
-from agent.model_client import OpenAICompatibleModel
+from agent.model_client import ModelConfigurationError, OpenAICompatibleModel
 from database.repository import ConversationRepository
+from routes.auth import router as auth_router
 from routes.conversations import router as conversations_router
+from routes.copilot import router as copilot_router
 from routes.desk import router as desk_router
+from routes.drafts import router as drafts_router
 from routes.catalog_vision import router as catalog_vision_router
+from routes.catalog_batch import router as catalog_batch_router
 from routes.health import router as health_router
 from routes.pages import router as pages_router
-from routes.wechat_kf import router as wechat_kf_router
 from routes.widget import router as widget_router
 from .channels import LocalChannelAdapter
 from .service import ConversationService
-from .wechat_kf import WeChatConfig, WeChatKfClient, WeChatSyncWorker
 from .widget import load_widget_sites
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -67,21 +69,26 @@ async def lifespan(app: FastAPI):
 
     repository = ConversationRepository(database_url)
     model = None
+    vision_model = None
     stop = asyncio.Event()
     workers: list[asyncio.Task[None]] = []
     try:
         await run_in_threadpool(repository.initialize)
-        wechat_config = WeChatConfig.from_env()
-        app.state.wechat_kf_config = wechat_config
-        wechat_client = WeChatKfClient(wechat_config) if wechat_config is not None else None
-        if wechat_config is not None:
-            await run_in_threadpool(repository.activate_wechat, wechat_config.account)
         model_enabled = getenv("BUSSINESS_AGENT_ENABLE_MODEL", "false").strip().lower() in ("true", "1")
         agent_limits = AgentLimits.from_env() if model_enabled else AgentLimits()
         model = OpenAICompatibleModel.from_env(limits=agent_limits) if model_enabled else None
+        if model_enabled:
+            try:
+                vision_model = OpenAICompatibleModel.from_vision_env(limits=agent_limits)
+            except ModelConfigurationError:
+                vision_model = None
         app.state.channel_adapter = LocalChannelAdapter()
         service = ConversationService(
-            repository, app.state.channel_adapter, model=model, agent_limits=agent_limits, wechat_client=wechat_client,
+            repository,
+            app.state.channel_adapter,
+            model=model,
+            vision_model=vision_model,
+            agent_limits=agent_limits,
         )
         app.state.conversation_service = service
         app.state.conversation_repository = repository
@@ -98,9 +105,6 @@ async def lifespan(app: FastAPI):
                 stop,
                 sweep_stale=lambda: run_in_threadpool(repository.expire_stale_turns),
             )))
-        if wechat_client is not None:
-            worker = WeChatSyncWorker(wechat_client, repository, service)
-            workers.append(asyncio.create_task(run_queue_worker("WeChat", lambda: run_in_threadpool(worker.process_next), stop)))
         yield
     finally:
         stop.set()
@@ -110,6 +114,8 @@ async def lifespan(app: FastAPI):
             try:
                 if model is not None:
                     await model.aclose()
+                if vision_model is not None:
+                    await vision_model.aclose()
             finally:
                 await run_in_threadpool(repository.close)
 
@@ -117,11 +123,23 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="电商客服 Agent", lifespan=lifespan)
 app.state.templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
 
+
+@app.middleware("http")
+async def revalidate_static_assets(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
 app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
 app.include_router(health_router)
+app.include_router(auth_router)
 app.include_router(pages_router)
 app.include_router(conversations_router)
+app.include_router(copilot_router)
 app.include_router(desk_router)
+app.include_router(drafts_router)
 app.include_router(catalog_vision_router)
+app.include_router(catalog_batch_router)
 app.include_router(widget_router)
-app.include_router(wechat_kf_router)

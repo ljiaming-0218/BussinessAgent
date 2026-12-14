@@ -5,14 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>商家工作台</title>
     <link rel="icon" href="data:,">
-    <link rel="stylesheet" href="{{ url_for('static', path='desk.css') }}">
-    <script defer src="{{ url_for('static', path='desk.js') }}"></script>
-    <script defer src="{{ url_for('static', path='desk-catalog.js') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static', path='desk.css') }}?v={{ asset_v }}">
+    <script defer src="{{ url_for('static', path='desk.js') }}?v={{ asset_v }}"></script>
+    <script defer src="{{ url_for('static', path='desk-catalog-fields.js') }}?v={{ asset_v }}"></script>
+    <script defer src="{{ url_for('static', path='desk-catalog.js') }}?v={{ asset_v }}"></script>
 </head>
 <body>
     <div class="desk-shell" id="desk-shell">
     <aside class="desk-rail" id="desk-rail" aria-label="商家运营导航" hidden>
-        <div class="desk-brand"><span class="desk-mark" aria-hidden="true">BA</span><strong>BussinessAgent</strong></div>
+        <div class="desk-brand"><span class="desk-mark" aria-hidden="true">BA</span><strong>BusinessAgent</strong></div>
         <p class="rail-label">商家运营</p>
         <nav class="desk-navigation" aria-label="工作台模块">
             <button class="rail-button" type="button" id="open-overview" data-desk-view="overview" aria-current="page">
@@ -32,24 +33,47 @@
     <div class="desk-content">
     <header class="topbar">
         <div class="topbar-content">
-            <span class="login-brand" id="login-brand"><span class="desk-mark" aria-hidden="true">BA</span>BussinessAgent 商家工作台</span>
+            <span class="login-brand" id="login-brand"><span class="desk-mark" aria-hidden="true">BA</span>BusinessAgent 商家工作台</span>
             <div class="desk-breadcrumb" id="desk-breadcrumb" hidden><span>商家运营</span><span class="breadcrumb-slash" aria-hidden="true">/</span><strong id="desk-current-page">运营总览</strong></div>
             <div class="session" id="session" hidden>
-                <span>当前店铺 · <strong id="shop-name"></strong></span>
-                <button id="logout" class="link-button" type="button">退出</button>
+                <span class="session-meta"><span id="staff-name"></span><span class="session-dot" aria-hidden="true">·</span><strong id="shop-name"></strong></span>
+                <button id="logout" class="link-button" type="button">退出登录</button>
             </div>
         </div>
     </header>
 
     <main>
         <section class="login-panel" id="login-panel" aria-labelledby="login-heading">
-            <h2 id="login-heading">坐席登录</h2>
-            <form id="login-form">
-                <label for="staff-token">演示坐席令牌</label>
-                <input id="staff-token" type="password" required autocomplete="off" spellcheck="false">
-                <button type="submit" class="button primary" id="login-button">进入工作台</button>
+            <div class="login-header">
+                <h1 id="login-heading">登录商家工作台</h1>
+                <p class="subtle">管理商品知识、人工接管会话与自动接待规则</p>
+            </div>
+            <form id="login-form" class="login-form">
+                <label class="field-label" for="staff-username">
+                    <span>账号</span>
+                    <input id="staff-username" name="username" type="text" required autocomplete="username" placeholder="请输入账号，默认 admin" spellcheck="false">
+                </label>
+                <label class="field-label" for="staff-password">
+                    <span>密码</span>
+                    <input id="staff-password" name="password" type="password" required autocomplete="current-password" placeholder="请输入密码">
+                </label>
+                <label class="remember-row" for="staff-remember">
+                    <input id="staff-remember" type="checkbox" checked>
+                    <span>7 天内保持登录</span>
+                </label>
+                <button type="submit" class="button primary login-submit" id="login-button">进入工作台</button>
                 <p id="login-status" class="feedback" role="status"></p>
             </form>
+            <details class="token-login-details" id="token-login-details">
+                <summary>使用开发者令牌登录</summary>
+                <form id="token-login-form" class="token-login-form">
+                    <label class="field-label" for="staff-token">
+                        <span>Bearer 令牌</span>
+                        <input id="staff-token" type="password" required autocomplete="off" spellcheck="false" placeholder="粘贴服务端配置的访问令牌">
+                    </label>
+                    <button type="submit" class="button" id="token-login-button">令牌登录</button>
+                </form>
+            </details>
         </section>
 
         <div id="workspace" hidden>
@@ -121,7 +145,6 @@
                                 <button type="submit" id="send-reply" class="button primary" disabled>发送</button>
                             </div>
                         </form>
-                        <p class="composer subtle" id="wechat-handoff-note" hidden>人工回复请在企业微信客服原会话操作。</p>
                     </div>
                 </section>
 
@@ -184,6 +207,19 @@
                         <button class="button small" type="button" id="catalog-next">下一页</button>
                     </nav>
                 </div>
+                <details class="catalog-tools" id="catalog-batch-panel">
+                    <summary>批量导入商品与 SKU</summary>
+                    <p class="subtle">支持 UTF-8 CSV、单工作表 XLSX，最多 500 行／50 件商品。同一商品按链接分组；发布将替换表格中商品的全部 SKU。</p>
+                    <p class="subtle">表格金额单位为分，表单金额单位为元。未提供的商品规则列会保留原值；提供后留空表示清除该项，请在预览中核对。</p>
+                    <div class="catalog-tool-actions">
+                        <button class="button small" type="button" id="catalog-template">下载 CSV 模板</button>
+                        <label>选择表格<input type="file" id="catalog-batch-file" accept=".csv,.xlsx"></label>
+                        <button class="button" type="button" id="catalog-batch-preview">校验并预览</button>
+                    </div>
+                    <div id="catalog-batch-result" hidden></div>
+                    <button class="button primary" type="button" id="catalog-batch-publish" disabled>确认发布本批次</button>
+                    <p class="feedback" id="catalog-batch-status" role="status"></p>
+                </details>
                 <section class="catalog-editor" id="catalog-editor" aria-labelledby="catalog-heading" hidden>
                     <div class="section-heading">
                         <h2 id="catalog-heading">新增商品</h2>
@@ -192,10 +228,18 @@
                     <form id="catalog-form">
                         <div class="catalog-source">
                             <label>商品链接<input id="catalog-url" type="url" maxlength="2083" required></label>
-                            <label>微信小店商品 ID（可选）<input id="catalog-wechat-id" inputmode="numeric" pattern="[1-9][0-9]{0,19}"></label>
                             <label>商品名称<input id="catalog-title" minlength="2" maxlength="100" required></label>
                         </div>
-                        <div><button class="link-button catalog-import" type="button" id="catalog-import">从微信小店读取</button></div>
+                        <details class="catalog-tools">
+                            <summary>从详情图生成草稿</summary>
+                            <p class="subtle">先填写商品链接与名称，再选择 1～4 张图片。草稿需逐项核对，填入后仍需预览和发布。</p>
+                            <label>本地详情图<input type="file" id="catalog-vision-files" accept="image/png,image/jpeg,image/webp" multiple></label>
+                            <label>或填写公开图片 URL（每行一个）<textarea id="catalog-vision-urls" rows="2" maxlength="8200" placeholder="https://img.alicdn.com/…"></textarea></label>
+                            <button class="button" type="button" id="catalog-vision-generate">解析详情图</button>
+                            <div id="catalog-vision-result" hidden></div>
+                            <button class="button" type="button" id="catalog-vision-apply" hidden>用草稿替换规格与问答</button>
+                            <p class="feedback" id="catalog-vision-status" role="status"></p>
+                        </details>
                         <div class="catalog-body">
                             <label class="catalog-material">商品资料<textarea id="catalog-source-text" rows="9" maxlength="2000" placeholder="每行填写一条已确认的规格或说明，例如：净重 420 克。"></textarea></label>
                             <section class="catalog-faq" aria-labelledby="catalog-faq-heading">
@@ -204,6 +248,27 @@
                                 <button class="button catalog-add" type="button" id="catalog-add-fact">添加问答</button>
                             </section>
                         </div>
+                        <details class="catalog-tools" open>
+                            <summary>SKU 规格与价格</summary>
+                            <p class="subtle">金额填写元；尺寸 cm、容量 ml、承重 kg。留空表示未知。编号用于关联议价规则，发布后修改需同步规则。</p>
+                            <div id="catalog-skus"></div>
+                            <button class="button" type="button" id="catalog-add-sku">添加 SKU</button>
+                        </details>
+                        <details class="catalog-tools">
+                            <summary>成色、邮费与议价规则</summary>
+                            <div class="catalog-field-grid" id="catalog-trade-fields"></div>
+                            <h3>地区邮费例外</h3>
+                            <div id="catalog-regions"></div>
+                            <button class="button small" type="button" id="catalog-add-region">添加地区规则</button>
+                            <p class="subtle">以下议价金额仅供商家配置，不加入买家问答证据。切换到人工处理或一口价后，发布时将清空议价金额。</p>
+                            <fieldset id="catalog-bargain-fields" hidden>
+                                <legend>按 SKU 配置议价条件</legend>
+                                <div id="catalog-floors"></div>
+                                <button class="button small" type="button" id="catalog-add-floor">添加内部底线</button>
+                                <div id="catalog-discounts"></div>
+                                <button class="button small" type="button" id="catalog-add-discount">添加多件优惠</button>
+                            </fieldset>
+                        </details>
                         <div class="catalog-footer"><button class="button" type="submit">预览</button><button class="button primary" type="button" id="catalog-publish" disabled>发布资料</button></div>
                     </form>
                     <section class="catalog-preview" id="catalog-preview" aria-label="发布预览" hidden>

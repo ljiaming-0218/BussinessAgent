@@ -1,0 +1,311 @@
+[
+  {
+    "case": "missing_version",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "client_message_id": "click-a"
+        },
+        "http": 422,
+        "queued": 0,
+        "status": "pending"
+      }
+    ]
+  },
+  {
+    "case": "missing_key",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7
+        },
+        "http": 422,
+        "queued": 0,
+        "status": "pending"
+      }
+    ]
+  },
+  {
+    "case": "blank_key",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "  "
+        },
+        "http": 422,
+        "queued": 0,
+        "status": "pending"
+      }
+    ]
+  },
+  {
+    "case": "stale_version",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 6,
+          "client_message_id": "click-a"
+        },
+        "http": 409,
+        "queued": 0,
+        "status": "pending"
+      }
+    ]
+  },
+  {
+    "case": "another_staff",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 409,
+        "queued": 0,
+        "status": "pending"
+      }
+    ],
+    "assigned": "other"
+  },
+  {
+    "case": "dismiss_no_send",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a",
+          "action": "dismissed"
+        },
+        "http": 422,
+        "queued": 0,
+        "status": "pending"
+      }
+    ]
+  },
+  {
+    "case": "empty_draft",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 422,
+        "queued": 0,
+        "status": "pending"
+      }
+    ],
+    "draft": null
+  },
+  {
+    "case": "draft_only",
+    "steps": [
+      {
+        "request": {
+          "send": false,
+          "action": "edited",
+          "final_text": "edit"
+        },
+        "http": 200,
+        "queued": 0,
+        "status": "edited"
+      }
+    ]
+  },
+  {
+    "case": "stable_retry",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 200,
+        "queued": 1,
+        "status": "adopted"
+      },
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 200,
+        "queued": 1,
+        "status": "adopted"
+      }
+    ]
+  },
+  {
+    "case": "distinct_clicks",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 200,
+        "queued": 1,
+        "status": "adopted"
+      },
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-b"
+        },
+        "http": 200,
+        "queued": 2,
+        "status": "adopted"
+      }
+    ]
+  },
+  {
+    "case": "retry_changed_text",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 200,
+        "queued": 1,
+        "status": "adopted"
+      },
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a",
+          "final_text": "changed"
+        },
+        "http": 409,
+        "queued": 1,
+        "status": "adopted"
+      }
+    ]
+  },
+  {
+    "case": "retry_changed_action",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 200,
+        "queued": 1,
+        "status": "adopted"
+      },
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a",
+          "action": "edited"
+        },
+        "http": 409,
+        "queued": 1,
+        "status": "adopted"
+      }
+    ]
+  },
+  {
+    "case": "retry_changed_version",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 200,
+        "queued": 1,
+        "status": "adopted"
+      },
+      {
+        "request": {
+          "send": true,
+          "reception_version": 8,
+          "client_message_id": "click-a"
+        },
+        "http": 409,
+        "queued": 1,
+        "status": "adopted"
+      }
+    ]
+  },
+  {
+    "case": "edited_retry",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a",
+          "action": "edited",
+          "final_text": "edited content"
+        },
+        "http": 200,
+        "queued": 1,
+        "status": "edited"
+      },
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a",
+          "action": "edited",
+          "final_text": "edited content"
+        },
+        "http": 200,
+        "queued": 1,
+        "status": "edited"
+      }
+    ]
+  },
+  {
+    "case": "rollback_after_insert",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 500,
+        "queued": 0,
+        "status": "pending"
+      }
+    ],
+    "fail_update": true
+  },
+  {
+    "case": "unknown_suggestion",
+    "steps": [
+      {
+        "request": {
+          "send": true,
+          "reception_version": 7,
+          "client_message_id": "click-a"
+        },
+        "http": 404,
+        "queued": 0,
+        "status": "pending"
+      }
+    ],
+    "suggestion_id": 2
+  }
+]

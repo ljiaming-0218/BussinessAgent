@@ -1,13 +1,17 @@
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
+from os import getenv
 from uuid import UUID, uuid4
 
 from fastapi.concurrency import run_in_threadpool
 
+from agent.buyer_vision import analyze_buyer_images
 from agent.demo_knowledge import DEMO_KNOWLEDGE
 from agent.graph import RETURN_POLICY_TERMS, AgentLimits, AgentTurn, build_agent_graph
+from agent.l1_triage import check_outbound_safety, extract_buyer_slots, triage_inbound_message
 from agent.model_client import OpenAICompatibleModel
 from agent.tools import OrderLookupRequest, OrderLookupResult, OrderLookupScope, SupportEvidence
 from database.repository import (
@@ -25,12 +29,11 @@ from database.repository import (
     ShopPolicyLookup,
     WidgetSession,
 )
-from database.wechat_kf import WeChatTarget
 from memory.context import asks_previous_product_size, parse_order_lookup, parse_product_selection
 from schemas.agent_decision import AgentDecision
+from schemas.copilot import ItemCardPayload
 
-from .channels import DeliveryReceipt, LocalChannelAdapter
-from .wechat_kf import WeChatKfClient
+from .channels import LocalChannelAdapter
 
 
 logger = logging.getLogger(__name__)
@@ -45,13 +48,22 @@ class ConversationService:
         channel: LocalChannelAdapter | None = None,
         model: OpenAICompatibleModel | None = None,
         *,
+        vision_model: OpenAICompatibleModel | None = None,
+        debounce_seconds: float | None = None,
         agent_limits: AgentLimits = AgentLimits(),
-        wechat_client: WeChatKfClient | None = None,
     ) -> None:
         self._repository = repository
         self._channel = channel or LocalChannelAdapter()
+        self._vision_model = vision_model
+        if debounce_seconds is None:
+            raw_debounce = getenv("BUSSINESS_AGENT_DEBOUNCE_SECONDS", "0").strip()
+            try:
+                self._debounce_seconds = max(0.0, float(raw_debounce))
+            except ValueError:
+                self._debounce_seconds = 0.0
+        else:
+            self._debounce_seconds = max(0.0, float(debounce_seconds))
         self._agent_limits = agent_limits
-        self._wechat_client = wechat_client
         self._agent_graph = None
         if model is not None:
             self._agent_graph = build_agent_graph(
@@ -105,8 +117,9 @@ class ConversationService:
         client_message_id: str,
         text: str,
         *,
+        item_card: ItemCardPayload | None = None,
+        image_urls: Sequence[str] = (),
         widget_token_hash: bytes | None = None,
-        wechat_target: WeChatTarget | None = None,
     ) -> UUID:
         """Record a customer message and answer supported business questions."""
         inbound = MessageRecord(
@@ -116,7 +129,6 @@ class ConversationService:
             text=text,
             created_at=datetime.now(UTC),
             client_message_id=client_message_id,
-            channel_message_id=client_message_id if wechat_target else None,
         )
         order_request = parse_order_lookup(text, allow_bare_suffix=True)
         intent = self._get_reply_intent(text)
@@ -129,17 +141,12 @@ class ConversationService:
             self._build_reply_text,
             order_request=order_request,
             agent_turn_seconds=self._agent_limits.turn_seconds if self._agent_graph is not None else None,
+            debounce_seconds=self._debounce_seconds if self._agent_graph is not None else 0.0,
             product_selection=parse_product_selection(text) if self._agent_graph is None else None,
+            item_card=item_card,
+            image_urls=image_urls,
             widget_token_hash=widget_token_hash,
-            wechat_target=wechat_target,
         )
-
-    def record_wechat_text(self, target: WeChatTarget, message_id: str, text: str) -> None:
-        conversation_id = self._repository.create_wechat_conversation(target)
-        try:
-            self.record_inbound_message(conversation_id, message_id, text, wechat_target=target)
-        except DuplicateMessageConflictError:
-            logger.warning("Ignored a WeChat message whose ID matched a different stored payload")
 
     async def process_next_agent_turn(self, *, expire_stale: bool = True) -> bool:
         if self._agent_graph is None:
@@ -165,9 +172,53 @@ class ConversationService:
 
             scope = task.scope
             order_request = parse_order_lookup(task.text, allow_bare_suffix=scope.awaiting_order_choice)
+            image_analysis = (
+                await analyze_buyer_images(self._vision_model, task.image_urls, buyer_text=task.text)
+                if task.image_urls else None
+            )
+            image_summary = image_analysis.summary if image_analysis else None
             catalog_knowledge = await run_in_threadpool(
                 self._repository.load_catalog_knowledge, task.conversation_id, scope.shop_id, task.text,
             )
+            context_products = await run_in_threadpool(
+                self._repository.get_context_catalog_products, task.conversation_id, scope.shop_id,
+            )
+            triage = triage_inbound_message(task.text, products=context_products, image_summary=image_summary)
+            if triage is not None and triage.requires_handoff:
+                await run_in_threadpool(
+                    self._repository.finish_agent_turn,
+                    task,
+                    None,
+                    None,
+                    lambda _: AgentResolution(
+                        "handoff",
+                        draft_text=triage.draft_text,
+                        handoff_reason=triage.handoff_reason,
+                        triage_tag=triage.triage_tag,
+                        priority=triage.priority,
+                        summary=triage.summary,
+                        image_summary=triage.image_summary,
+                        mark_waiting_human=triage.triage_tag in ("emotion_escalation", "after_sale_damage"),
+                    ),
+                )
+                return True
+            if triage is not None and not triage.requires_handoff and triage.draft_text:
+                await run_in_threadpool(
+                    self._repository.finish_agent_turn,
+                    task,
+                    None,
+                    None,
+                    lambda _: AgentResolution(
+                        "reply",
+                        delivery_text=triage.draft_text,
+                        draft_text=triage.draft_text,
+                        evidence_ids=triage.evidence_ids,
+                        triage_tag=triage.triage_tag,
+                        priority=triage.priority,
+                        summary=triage.summary,
+                    ),
+                )
+                return True
             has_single_catalog_product = bool(catalog_knowledge and catalog_knowledge[0] and catalog_knowledge[1])
             if (
                 not has_single_catalog_product
@@ -183,6 +234,10 @@ class ConversationService:
                     return_policy = SupportEvidence(
                         evidence_id=policy.evidence_id, text=policy.text, source="店铺当前退货政策"
                     )
+            recent_history = await run_in_threadpool(self._repository.list_recent_history, task.conversation_id, limit=10)
+            buyer_slots = extract_buyer_slots(task.text)
+            if image_analysis and image_analysis.measured_cm:
+                buyer_slots["image_measured_cm"] = image_analysis.measured_cm
             turn = AgentTurn(
                 text=task.text,
                 conversation_id=task.conversation_id,
@@ -191,6 +246,9 @@ class ConversationService:
                 verified_customer_id=scope.customer_id if scope.can_lookup_orders else None,
                 awaiting_order_choice=scope.awaiting_order_choice,
                 return_policy=return_policy,
+                recent_history=recent_history,
+                buyer_slots=buyer_slots,
+                buyer_image_summary=image_summary,
                 received_at=task.received_at,
                 deadline=task.deadline,
             )
@@ -201,7 +259,13 @@ class ConversationService:
                 intent = {"pre_sale": "product", "in_sale": "order", "after_sale": "return_policy"}[decision.scene]
             await run_in_threadpool(
                 self._repository.finish_agent_turn, task, intent, order_request,
-                partial(self._resolve_agent_delivery, task.conversation_id, decision, result.get("evidence", ())),
+                partial(
+                    self._resolve_agent_delivery,
+                    task.conversation_id,
+                    decision,
+                    result.get("evidence", ()),
+                    image_summary=image_summary,
+                ),
             )
         except Exception as error:
             logger.warning("Agent turn %s needs handoff: %s", task.task_id, type(error).__name__)
@@ -248,19 +312,29 @@ class ConversationService:
         decision: AgentDecision,
         evidence: tuple[SupportEvidence, ...],
         current: ReplyData | None,
+        *,
+        image_summary: str | None = None,
     ) -> AgentResolution:
         if decision.action == "handoff":
-            return AgentResolution("handoff", handoff_reason=decision.handoff_reason)
+            safety_blocked = bool(decision.handoff_reason and "红线" in decision.handoff_reason)
+            return AgentResolution(
+                "handoff",
+                handoff_reason=decision.handoff_reason,
+                triage_tag="safety_blocked" if safety_blocked else "knowledge_gap",
+                priority="high" if safety_blocked else "normal",
+                image_summary=image_summary,
+                safety_blocked=safety_blocked,
+            )
 
         cited = tuple(fact for fact in evidence if fact.evidence_id in decision.evidence_ids)
         if set(decision.evidence_ids) != {fact.evidence_id for fact in cited}:
-            return AgentResolution("handoff", draft_text=decision.text, handoff_reason="本轮证据归属无法核实")
+            return AgentResolution("handoff", draft_text=decision.text, handoff_reason="本轮证据归属无法核实", triage_tag="knowledge_gap")
         if decision.action == "clarify" and decision.scene != "in_sale":
             question = (
                 "你想了解哪款商品的哪项信息？" if decision.scene == "pre_sale"
                 else "你想了解怎么申请售后，还是查询已有申请的进度？"
             )
-            return AgentResolution("clarify", delivery_text=question, draft_text=decision.text)
+            return AgentResolution("clarify", delivery_text=question, draft_text=decision.text, image_summary=image_summary)
 
         matched = None
         if isinstance(current, OrderLookup):
@@ -269,11 +343,22 @@ class ConversationService:
                 matched = fact
         elif decision.scene == "pre_sale" and cited and all(fact.evidence_id.startswith("catalog:") for fact in cited):
             delivery_text = cited[0].text if len(cited) == 1 else "\n".join(fact.text for fact in cited)
+            safety = check_outbound_safety(delivery_text)
+            if safety.blocked:
+                return AgentResolution(
+                    "handoff",
+                    draft_text=decision.text,
+                    handoff_reason=safety.reason,
+                    triage_tag="safety_blocked",
+                    priority="high",
+                    safety_blocked=True,
+                )
             return AgentResolution(
                 decision.action,
                 delivery_text=delivery_text,
                 draft_text=decision.text,
                 evidence_ids=tuple(fact.evidence_id for fact in cited),
+                image_summary=image_summary,
             )
         elif isinstance(current, ProductSpec):
             current_text = self._build_reply_text(current)
@@ -283,9 +368,23 @@ class ConversationService:
                             (current.evidence_id, current.text)), None)
 
         if matched is None:
-            return AgentResolution("handoff", draft_text=decision.text, handoff_reason="引用的业务事实已变化或无法核实")
+            return AgentResolution("handoff", draft_text=decision.text, handoff_reason="引用的业务事实已变化或无法核实", triage_tag="knowledge_gap")
+        safety = check_outbound_safety(matched.text)
+        if safety.blocked:
+            return AgentResolution(
+                "handoff",
+                draft_text=decision.text,
+                handoff_reason=safety.reason,
+                triage_tag="safety_blocked",
+                priority="high",
+                safety_blocked=True,
+            )
         return AgentResolution(
-            decision.action, delivery_text=matched.text, draft_text=decision.text, evidence_ids=(matched.evidence_id,)
+            decision.action,
+            delivery_text=matched.text,
+            draft_text=decision.text,
+            evidence_ids=(matched.evidence_id,),
+            image_summary=image_summary,
         )
 
     def dispatch_next_delivery(self, *, expire_stale: bool = True) -> bool:
@@ -295,12 +394,7 @@ class ConversationService:
             return False
 
         try:
-            if task.wechat_target is None:
-                receipt = self._channel.prepare_delivery(task.text)
-            elif self._wechat_client is None or task.wechat_message_id is None:
-                receipt = DeliveryReceipt(False, "failed", error="wechat_account_unavailable")
-            else:
-                receipt = self._wechat_client.send_text(task.wechat_target, task.text, task.wechat_message_id)
+            receipt = self._channel.prepare_delivery(task.text)
         except TimeoutError:
             self._repository.finish_delivery(task.task_id, "unknown", error="dispatch_timeout")
         except Exception:

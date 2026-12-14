@@ -169,36 +169,22 @@ def test_desk_published_product_reaches_graph_and_rechecks_version(configure_tes
             assert detail["deliveries"][0]["text"] == "420 克"
 
 
-def test_desk_catalog_access_preview_and_revision_control(configure_test_database, monkeypatch):
+def test_desk_catalog_access_and_revision_control(configure_test_database, monkeypatch):
     monkeypatch.setenv("BUSSINESS_AGENT_DEMO_STAFF_TOKEN", "catalog-test")
     monkeypatch.setenv("BUSSINESS_AGENT_DEMO_STAFF_SHOP_ID", "demo-shop")
-    monkeypatch.setenv("BUSSINESS_AGENT_WECHAT_CATALOG_SHOP_ID", "demo-shop")
-    monkeypatch.delenv("BUSSINESS_AGENT_WECHAT_CATALOG_ACCESS_TOKEN", raising=False)
     headers = {"Authorization": "Bearer catalog-test"}
     url = "/api/v1/desk/products"
-    wechat = {"source_url": "https://weixin.qq.com/shop/item?product_id=123", "wechat_product_id": "123"}
+    draft = {
+        "source_url": "https://www.goofish.com/item?id=123",
+        "title": "商城背包",
+        "facts": [{"aliases": ["颜色"], "text": "颜色可选：黑色。"}],
+        "expected_version": 0,
+    }
 
     with TestClient(app) as client:
         assert 'id="open-catalog"' in client.get("/desk").text
         assert client.get(url).status_code == 401
-        assert client.post(f"{url}/preview", headers=headers, json=wechat).status_code == 503
-
-        monkeypatch.setenv("BUSSINESS_AGENT_WECHAT_CATALOG_ACCESS_TOKEN", "test-placeholder")
-
-        def fake_urlopen(request, timeout):
-            assert request.full_url.startswith("https://api.weixin.qq.com/channels/ec/product/get?")
-            assert json.loads(request.data) == {"product_id": "123", "data_type": 1}
-            return BytesIO(json.dumps({"errcode": 0, "product": {
-                "product_id": "123", "title": "商城背包",
-                "skus": [{"sku_attrs": [{"attr_key": "颜色", "attr_value": "黑色"}]}],
-            }}).encode())
-
-        monkeypatch.setattr("server.catalog_import.urlopen", fake_urlopen)
-        preview = client.post(f"{url}/preview", headers=headers, json=wechat)
-        assert preview.status_code == 200
-        assert "黑色" in preview.json()["draft"]["facts"][0]["text"]
         assert client.get(url, headers=headers).json()["items"] == []
-        draft = {**preview.json()["draft"], "expected_version": preview.json()["expected_version"]}
         created = client.post(url, headers=headers, json=draft)
         assert created.status_code == 200 and created.json()["version"] == 1
         assert client.post(url, headers=headers, json=draft).json() == created.json()
@@ -208,12 +194,8 @@ def test_desk_catalog_access_preview_and_revision_control(configure_test_databas
             **draft, "expected_version": 1, "facts": [*draft["facts"], extra],
         })
         assert saved.status_code == 200 and saved.json()["version"] == 2
-        refreshed = client.post(f"{url}/preview", headers=headers, json=wechat).json()
-        assert refreshed["expected_version"] == 2
-        assert any(fact["text"] == "420 克" for fact in refreshed["draft"]["facts"])
         monkeypatch.setenv("BUSSINESS_AGENT_DEMO_STAFF_SHOP_ID", "demo-shop-b")
         assert client.get(url, headers=headers).json()["items"] == []
-        assert client.post(f"{url}/preview", headers=headers, json=wechat).status_code == 503
 
 
 def test_ai_catalog_faq_uses_source_and_stays_draft(configure_test_database, monkeypatch):

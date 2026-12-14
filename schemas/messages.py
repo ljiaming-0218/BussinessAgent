@@ -2,9 +2,10 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints
 
 from schemas.conversations import ReceptionVersion
+from schemas.copilot import ItemCardPayload
 
 NonBlankString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 MessageDirection = Literal["inbound", "outbound"]
@@ -15,6 +16,8 @@ DeliveryStatus = Literal["pending", "sent", "failed", "unknown", "canceled"]
 class MessageCreate(BaseModel):
     client_message_id: NonBlankString
     text: NonBlankString
+    item_card: ItemCardPayload | None = None
+    image_urls: Annotated[list[HttpUrl], Field(max_length=4)] = Field(default_factory=list)
 
 
 class HumanMessageCreate(BaseModel):

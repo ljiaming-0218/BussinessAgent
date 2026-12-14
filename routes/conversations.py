@@ -118,6 +118,8 @@ def post_message(
             conversation_id=conversation_id,
             client_message_id=payload.client_message_id,
             text=payload.text,
+            item_card=payload.item_card,
+            image_urls=[str(url) for url in payload.image_urls],
             widget_token_hash=widget_token,
         )
     except ConversationNotFoundError as exc:

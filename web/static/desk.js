@@ -3,9 +3,8 @@
 const byId = (id) => document.getElementById(id);
 const modeLabels = {auto: "自动", human: "人工", waiting_human: "待人工"};
 const deliveryLabels = {pending: "待发送", dispatching: "发送中", sent: "已发送", failed: "发送失败", unknown: "结果未知", canceled: "已取消"};
-const wechatDeliveryLabels = {...deliveryLabels, sent: "平台已受理"};
 const sourceLabels = {customer: "顾客", assistant: "自动客服", human: "人工客服"};
-const reasonLabels = {human_takeover: "已暂停自动接待", shop_auto_reply_disabled: "店铺已关闭自动接待", expired: "发送任务已超时", dispatch_timeout: "渠道回执超时", channel_error: "渠道处理异常", catalog_version_changed: "商品资料已更新，请核对后回复", wechat_account_unavailable: "微信客服账号未配置或已更改", wechat_reported_failure: "微信客服报告发送失败", wechat_text_size: "回复超过微信客服文本长度限制"};
+const reasonLabels = {human_takeover: "已暂停自动接待", shop_auto_reply_disabled: "店铺已关闭自动接待", expired: "发送任务已超时", dispatch_timeout: "渠道回执超时", channel_error: "渠道处理异常", catalog_version_changed: "商品资料已更新，请核对后回复"};
 const time = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit"});
 const dateTime = new Intl.DateTimeFormat("zh-CN", {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"});
 const pageSize = 30;
@@ -54,14 +53,15 @@ function errorText(error) {
 
 async function api(path, method = "GET", body, timeout = 8000) {
     const requestSession = session;
-    const headers = {Authorization: `Bearer ${token}`};
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const response = await fetch(`/api/v1${path}`, {
-        method, headers, cache: "no-store", signal: AbortSignal.timeout(timeout),
+        method, headers, credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(timeout),
         body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (requestSession !== session) throw new Error("Session changed");
-    if (response.status === 401) logout("令牌无效，请重新输入。");
+    if (response.status === 401) logout("登录已过期，请重新登录。", {notifyServer: false});
     if (!response.ok) {
         const detail = (await response.json().catch(() => null))?.detail;
         throw Object.assign(new Error("Request failed"), {status: response.status, detail});
@@ -116,11 +116,14 @@ for (const button of document.querySelectorAll("[data-desk-view]")) {
     });
 }
 
-function logout(message = "") {
+function logout(message = "", {notifyServer = false} = {}) {
     session += 1;
     token = "";
     settings = null;
     policyBase = null;
+    if (notifyServer) {
+        void fetch("/api/v1/auth/logout", {method: "POST", credentials: "same-origin", cache: "no-store"}).catch(() => {});
+    }
     resetCatalog();
     mode = "";
     offset = 0;
@@ -137,47 +140,109 @@ function logout(message = "") {
     byId("login-panel").hidden = false;
     for (const id of ["conversation-list", "messages", "deliveries"]) byId(id).replaceChildren();
     delete byId("conversation-list").dataset.content;
-    for (const id of ["shop-name", "customer-name", "conversation-id", "handoff-reason", "detail-agent"]) {
-        byId(id).textContent = "";
+    for (const id of ["shop-name", "staff-name", "customer-name", "conversation-id", "handoff-reason", "detail-agent"]) {
+        const node = byId(id);
+        if (node) node.textContent = "";
     }
     byId("policy-text").value = "";
     byId("policy-text").readOnly = false;
     byId("policy-version").textContent = "";
     for (const id of ["desk-alert", "policy-status", "toggle-status"]) showStatus(id);
-    for (const id of ["login-button", "save-policy", "auto-reply", "load-policy"]) byId(id).disabled = false;
+    for (const id of ["login-button", "token-login-button", "save-policy", "auto-reply", "load-policy"]) {
+        const node = byId(id);
+        if (node) node.disabled = false;
+    }
     showStatus("login-status", message, Boolean(message));
-    byId("staff-token").focus();
+    const usernameInput = byId("staff-username");
+    if (usernameInput) usernameInput.focus();
+}
+
+async function enterWorkspace(profile = null) {
+    settings = await api("/desk/settings");
+    byId("shop-name").textContent = settings.shop_id;
+    const staffName = byId("staff-name");
+    if (staffName) staffName.textContent = profile?.display_name || settings.agent_id;
+    byId("auto-reply").checked = settings.auto_reply;
+    setPolicy(settings);
+    byId("login-panel").hidden = true;
+    byId("session").hidden = false;
+    byId("desk-rail").hidden = false;
+    byId("desk-breadcrumb").hidden = false;
+    byId("login-brand").hidden = true;
+    byId("workspace").hidden = false;
+    displayDeskView("overview");
+    byId("open-overview").focus();
+    await loadOverview();
 }
 
 byId("login-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    token = byId("staff-token").value.trim();
-    if (!token) return;
+    const username = byId("staff-username").value.trim();
+    const password = byId("staff-password").value;
+    const remember = byId("staff-remember").checked;
+    if (!username || !password) return;
     const requestSession = ++session;
-    byId("staff-token").value = "";
+    token = "";
     byId("login-button").disabled = true;
     showStatus("login-status", "正在登录…");
     try {
-        settings = await api("/desk/settings");
-        byId("shop-name").textContent = settings.shop_id;
-        byId("auto-reply").checked = settings.auto_reply;
-        setPolicy(settings);
-        byId("login-panel").hidden = true;
-        byId("session").hidden = false;
-        byId("desk-rail").hidden = false;
-        byId("desk-breadcrumb").hidden = false;
-        byId("login-brand").hidden = true;
-        byId("workspace").hidden = false;
-        displayDeskView("overview");
-        byId("open-overview").focus();
-        await loadOverview();
+        const response = await fetch("/api/v1/auth/login", {
+            method: "POST",
+            credentials: "same-origin",
+            cache: "no-store",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({username, password, remember}),
+        });
+        if (requestSession !== session) return;
+        if (!response.ok) {
+            const detail = (await response.json().catch(() => null))?.detail;
+            throw Object.assign(new Error("Login failed"), {status: response.status, detail});
+        }
+        const profile = await response.json();
+        byId("staff-password").value = "";
+        await enterWorkspace(profile);
     } catch (error) {
-        if (requestSession === session) logout(errorText(error));
+        if (requestSession === session) {
+            showStatus("login-status", error.detail || "账号或密码不正确，请重试。", true);
+        }
     } finally {
         if (requestSession === session) byId("login-button").disabled = false;
     }
 });
-byId("logout").addEventListener("click", () => logout());
+
+const tokenLoginForm = byId("token-login-form");
+if (tokenLoginForm) {
+    tokenLoginForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        token = byId("staff-token").value.trim();
+        if (!token) return;
+        const requestSession = ++session;
+        byId("staff-token").value = "";
+        byId("token-login-button").disabled = true;
+        showStatus("login-status", "正在校验令牌…");
+        try {
+            await enterWorkspace();
+        } catch (error) {
+            if (requestSession === session) logout(errorText(error));
+        } finally {
+            if (requestSession === session) byId("token-login-button").disabled = false;
+        }
+    });
+}
+
+byId("logout").addEventListener("click", () => logout("", {notifyServer: true}));
+
+(async function restoreSession() {
+    const requestSession = ++session;
+    try {
+        const response = await fetch("/api/v1/auth/me", {credentials: "same-origin", cache: "no-store"});
+        if (requestSession !== session || !response.ok) return;
+        const profile = await response.json();
+        await enterWorkspace(profile);
+    } catch {
+        // Ignore network errors on initial silent session check.
+    }
+})();
 
 function selectConversation(id) {
     if (id === selectedId) return;
@@ -206,8 +271,7 @@ function renderList(data) {
             const button = element("button", "conversation-item");
             button.dataset.conversationId = item.conversation_id;
             button.setAttribute("aria-current", String(item.conversation_id === selectedId));
-            const name = item.channel === "wechat_kf" ? `微信客服 · ${item.customer_id.slice(-8)}` : item.customer_id;
-            button.append(element("span", "item-name", name), badge(item.desk_mode, modeLabels),
+            button.append(element("span", "item-name", item.customer_id), badge(item.desk_mode, modeLabels),
                 element("span", "preview", item.latest_text || "暂无消息"),
                 element("span", "item-time", item.latest_at ? dateTime.format(new Date(item.latest_at)) : ""));
             entry.append(button);
@@ -245,13 +309,11 @@ function updateComposer() {
 }
 
 function renderConversation(item, prior) {
-    const wechat = item.channel === "wechat_kf";
-    const receiptLabels = wechat ? wechatDeliveryLabels : deliveryLabels;
     byId("conversation-active").hidden = false;
     byId("conversation-empty").hidden = true;
     byId("details").hidden = false;
     byId("details-empty").hidden = true;
-    byId("customer-name").textContent = wechat ? `微信客服 · ${item.customer_id.slice(-8)}` : item.customer_id;
+    byId("customer-name").textContent = item.customer_id;
     byId("conversation-id").textContent = item.conversation_id;
     byId("conversation-mode").className = `badge ${item.desk_mode}`;
     byId("conversation-mode").textContent = modeLabels[item.desk_mode];
@@ -260,9 +322,7 @@ function renderConversation(item, prior) {
     byId("handoff").hidden = !item.handoff_reason;
     byId("handoff-reason").textContent = item.handoff_reason || "";
     byId("reception-action").hidden = item.reception_mode === "human" && !canReply();
-    byId("reception-action").textContent = canReply() ? "恢复自动" : wechat ? "暂停自动接待" : "接管";
-    byId("reply-form").hidden = wechat;
-    byId("wechat-handoff-note").hidden = !wechat;
+    byId("reception-action").textContent = canReply() ? "恢复自动" : "接管";
     updateComposer();
 
     if (JSON.stringify(prior?.messages) !== JSON.stringify(item.messages)) {
@@ -273,7 +333,7 @@ function renderConversation(item, prior) {
             const meta = element("div", "message-meta");
             meta.append(element("span", "", sourceLabels[message.source]),
                 element("time", "", time.format(new Date(message.created_at))));
-            if (message.delivery_status) meta.append(badge(message.delivery_status, receiptLabels));
+            if (message.delivery_status) meta.append(badge(message.delivery_status, deliveryLabels));
             node.append(meta, element("p", "bubble", message.text));
             return node;
         });
@@ -288,7 +348,7 @@ function renderConversation(item, prior) {
             const node = element("li", "delivery");
             const meta = element("div", "delivery-meta");
             meta.append(element("span", "", delivery.purpose === "human_reply" ? "人工" : "自动"),
-                badge(delivery.status, receiptLabels),
+                badge(delivery.status, deliveryLabels),
                 element("time", "subtle", time.format(new Date(delivery.finished_at || delivery.created_at))));
             node.append(meta, element("p", "delivery-text", delivery.text));
             if (delivery.evidence_ids?.length) {
@@ -430,7 +490,7 @@ byId("reply-text").addEventListener("input", updateComposer);
 byId("reply-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const text = byId("reply-text").value.trim();
-    if (!canReply() || selected?.channel === "wechat_kf" || actionBusy || !text) return;
+    if (!canReply() || actionBusy || !text) return;
     if (replyAttempt?.text !== text || replyAttempt?.reception_version !== selected.reception_version) {
         const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
         replyAttempt = {client_message_id: id, text, reception_version: selected.reception_version};

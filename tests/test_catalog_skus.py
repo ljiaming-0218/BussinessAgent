@@ -119,8 +119,12 @@ def test_structured_versions_round_trip_and_keep_private_prices_out_of_knowledge
     from server.service import ConversationService
     conversation_id = ConversationService(repository).create_conversation()
     _, knowledge = repository.load_catalog_knowledge(conversation_id, "demo-shop", "透明收纳盒材质")
-    assert [entry.text for entry in knowledge] == ["PET 材质"]
-    assert "2571" not in repr(knowledge) and "minimum_price" not in repr(knowledge)
+    knowledge_texts = [entry.text for entry in knowledge]
+    assert "PET 材质" in knowledge_texts
+    assert any(entry.knowledge_id.endswith(":sku:large") for entry in knowledge)
+    assert any(entry.knowledge_id.endswith(":rule:shipping") for entry in knowledge)
+    assert any(entry.knowledge_id.endswith(":rule:bargain") for entry in knowledge)
+    assert "2571" not in repr(knowledge) and "25.71" not in repr(knowledge) and "minimum_price" not in repr(knowledge)
     with repository._connect() as connection:
         rows = connection.execute(
             "SELECT version, skus FROM catalog_versions WHERE product_id = %s ORDER BY version", (first.product_id,),
@@ -176,22 +180,3 @@ def test_api_preserves_omitted_fields_validates_merges_and_allows_explicit_clear
         assert client.post(url, headers=headers, json={**payload, "expected_version": 2}).status_code == 409
         monkeypatch.setenv("BUSSINESS_AGENT_DEMO_STAFF_SHOP_ID", "demo-shop-b")
         assert client.get(url, headers=headers).json()["items"] == []
-
-
-def test_platform_preview_retains_merchant_skus_and_trade_rules(configure_test_database, monkeypatch):
-    monkeypatch.setenv("BUSSINESS_AGENT_DEMO_STAFF_TOKEN", "sku-preview")
-    monkeypatch.setenv("BUSSINESS_AGENT_DEMO_STAFF_SHOP_ID", "demo-shop")
-    payload = structured_product()
-    payload.update(source_url="https://weixin.qq.com/shop/item?product_id=123", wechat_product_id="123")
-    draft = CatalogDraft(source_url=payload["source_url"], wechat_product_id="123", title="平台名称", facts=[])
-    monkeypatch.setattr("routes.desk.import_wechat_product", lambda *_: draft)
-    headers = {"Authorization": "Bearer sku-preview"}
-    with TestClient(app) as client:
-        saved = client.post("/api/v1/desk/products", headers=headers, json=payload)
-        assert saved.status_code == 200
-        preview = client.post("/api/v1/desk/products/preview", headers=headers, json={
-            "source_url": payload["source_url"], "wechat_product_id": "123",
-        })
-        assert preview.status_code == 200
-        assert preview.json()["draft"]["skus"] == saved.json()["skus"]
-        assert preview.json()["draft"]["trade_rules"] == saved.json()["trade_rules"]

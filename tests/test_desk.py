@@ -137,3 +137,47 @@ def test_desk_shows_policy_change_handoff_and_model_uses_new_version(test_databa
     assert asyncio.run(service.process_next_agent_turn())
     assert service.dispatch_next_delivery()
     assert service.list_messages(home)[-1].text == text
+
+
+def test_staff_password_login_cookie_session_and_logout(configure_test_database, monkeypatch):
+    monkeypatch.setenv("BUSSINESS_AGENT_STAFF_DEFAULT_USERNAME", "merchant-owner")
+    monkeypatch.setenv("BUSSINESS_AGENT_STAFF_DEFAULT_PASSWORD", "SecretPass!23")
+    monkeypatch.setenv("BUSSINESS_AGENT_STAFF_DEFAULT_NAME", "百货店长")
+    monkeypatch.setenv("BUSSINESS_AGENT_DEMO_STAFF_SHOP_ID", "demo-shop")
+    monkeypatch.delenv("BUSSINESS_AGENT_DEMO_STAFF_TOKEN", raising=False)
+
+    with TestClient(app) as client:
+        page = client.get("/desk")
+        assert page.status_code == 200
+        assert 'id="staff-username"' in page.text and 'id="staff-password"' in page.text
+        assert client.get("/api/v1/auth/me").status_code == 401
+
+        wrong = client.post(
+            "/api/v1/auth/login",
+            json={"username": "merchant-owner", "password": "wrong-password"},
+        )
+        assert wrong.status_code == 401
+
+        login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "merchant-owner", "password": "SecretPass!23", "remember": True},
+        )
+        assert login.status_code == 200
+        assert login.json() == {
+            "username": "merchant-owner",
+            "display_name": "百货店长",
+            "shop_id": "demo-shop",
+            "role": "owner",
+        }
+        assert "ba_staff_session=" in login.headers.get("set-cookie", "")
+
+        # Subsequent requests succeed via HttpOnly cookie without Bearer header.
+        me = client.get("/api/v1/auth/me")
+        assert me.status_code == 200 and me.json()["display_name"] == "百货店长"
+        settings = client.get("/api/v1/desk/settings")
+        assert settings.status_code == 200 and settings.json()["shop_id"] == "demo-shop"
+
+        out = client.post("/api/v1/auth/logout")
+        assert out.status_code == 200 and out.json() == {"ok": True}
+        assert client.get("/api/v1/auth/me").status_code == 401
+        assert client.get("/api/v1/desk/settings").status_code == 401

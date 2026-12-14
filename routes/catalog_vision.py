@@ -66,14 +66,13 @@ async def draft_from_urls(payload: CatalogVisionRequest, request: Request, staff
         images = prepare_image_urls(payload)
     except VisionImageError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    source = CatalogSource(source_url=payload.source_url, wechat_product_id=payload.wechat_product_id)
+    source = CatalogSource(source_url=payload.source_url)
     return await _draft(payload.title, source, images, request, staff)
 
 
 @router.post("/vision-draft/upload", openapi_extra={"requestBody": {"required": True, "content": {
     "multipart/form-data": {"schema": {"type": "object", "required": ["title", "source_url", "images"],
         "properties": {"title": {"type": "string"}, "source_url": {"type": "string"},
-            "wechat_product_id": {"type": "string"},
             "images": {"type": "array", "minItems": 1, "maxItems": 4,
                        "items": {"type": "string", "format": "binary"}}}}}}}})
 async def draft_from_upload(request: Request, staff: Staff) -> CatalogVisionResult:
@@ -99,11 +98,11 @@ async def draft_from_upload(request: Request, staff: Staff) -> CatalogVisionResu
 
     bounded = Request(request.scope, receive=bounded_receive)
     try:
-        async with bounded.form(max_files=4, max_fields=3, max_part_size=8192) as form:
-            if set(form.keys()) - {"title", "source_url", "wechat_product_id", "images"}:
+        async with bounded.form(max_files=4, max_fields=2, max_part_size=8192) as form:
+            if set(form.keys()) - {"title", "source_url", "images"}:
                 raise HTTPException(status_code=422, detail="未知上传字段。")
             fields = {}
-            for key in ("title", "source_url", "wechat_product_id"):
+            for key in ("title", "source_url"):
                 values = form.getlist(key)
                 if len(values) > 1 or any(not isinstance(value, str) for value in values):
                     raise HTTPException(status_code=422, detail="商品字段必须为单个文本值。")

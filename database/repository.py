@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -13,11 +13,19 @@ from psycopg_pool import ConnectionPool
 
 from agent.retrieval import KnowledgeEntry
 from memory.context import ProductSelection, requests_human
-from schemas.catalog import CatalogProduct, CatalogPublish, CatalogSource
+from schemas.catalog import CatalogFact, CatalogProduct, CatalogPublish, CatalogSource
 from schemas.conversations import OrderLookupRequest
+from schemas.copilot import CopilotSuggestionItem, ItemCardPayload, OperationMode
+from schemas.drafts import (
+    DraftStatus,
+    ListingDraftCreate,
+    ListingDraftItem,
+    ListingDraftPromote,
+    ListingDraftUpdate,
+)
 
-from . import catalog, wechat_kf
-from .wechat_kf import WeChatAccount, WeChatSync, WeChatTarget
+from . import catalog, copilot, drafts, staff_auth
+from .staff_auth import StaffAccount
 
 
 DEFAULT_DEMO_PRODUCT_ID = "demo-a"
@@ -51,9 +59,8 @@ _DESK_CONVERSATION_SELECT = """
                 ELSE conversation.reception_mode END AS desk_mode,
            CASE WHEN turn.status = 'handoff' THEN turn.handoff_reason END AS handoff_reason,
            latest.text AS latest_text, latest.created_at AS latest_at,
-           CASE WHEN wechat.conversation_id IS NULL THEN 'local' ELSE 'wechat_kf' END AS channel
+           'local' AS channel
     FROM conversation_customers customer JOIN conversations conversation USING (conversation_id)
-    LEFT JOIN wechat_kf_conversations wechat USING (conversation_id)
     LEFT JOIN LATERAL (
         SELECT left(text, 180) AS text, created_at FROM messages
         WHERE conversation_id = conversation.conversation_id ORDER BY sequence DESC LIMIT 1
@@ -70,7 +77,6 @@ _DESK_CONVERSATION_SELECT = """
     ) turn ON true
     WHERE customer.shop_id = %(shop_id)s
       AND (customer.customer_id IN (%(customer)s, %(multi_customer)s)
-           OR wechat.conversation_id IS NOT NULL
            OR EXISTS (SELECT 1 FROM widget_sessions session WHERE session.conversation_id = conversation.conversation_id))
 """
 
@@ -101,6 +107,10 @@ class ConversationAlreadyTakenError(Exception):
 
 class ReceptionConflictError(Exception):
     """The requested reception version is stale or is assigned to a different agent."""
+
+
+class MissingSuggestionTextError(Exception):
+    """The requested suggestion has no sendable text."""
 
 
 class PolicyVersionConflictError(Exception):
@@ -176,8 +186,6 @@ class DeliveryTask:
     task_id: int
     conversation_id: UUID
     text: str
-    wechat_target: WeChatTarget | None = None
-    wechat_message_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +226,9 @@ class AgentTurnTask:
     deadline: datetime
     reception_version: int
     scope: ConversationScope
+    image_urls: tuple[str, ...] = ()
+    merged_message_ids: tuple[UUID, ...] = ()
+    operation_mode: OperationMode = "auto"
 
 
 @dataclass(frozen=True)
@@ -228,6 +239,12 @@ class AgentResolution:
     evidence_ids: tuple[str, ...] = ()
     handoff_reason: str | None = None
     product_selection: ProductSelection | None = None
+    triage_tag: str = "pre_sale_auto_safe"
+    priority: str = "normal"
+    summary: str = ""
+    image_summary: str | None = None
+    safety_blocked: bool = False
+    mark_waiting_human: bool = False
 
 
 class ConversationRepository:
@@ -284,6 +301,10 @@ class ConversationRepository:
                 CREATE INDEX IF NOT EXISTS agent_turns_active_by_conversation
                     ON agent_turns (conversation_id, task_id) WHERE status IN ('pending', 'processing');
                 ALTER TABLE agent_turns ADD COLUMN IF NOT EXISTS reception_version BIGINT NOT NULL DEFAULT 0;
+                ALTER TABLE agent_turns ADD COLUMN IF NOT EXISTS ready_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();
+                ALTER TABLE agent_turns ADD COLUMN IF NOT EXISTS merged_text TEXT;
+                ALTER TABLE agent_turns ADD COLUMN IF NOT EXISTS merged_message_ids UUID[] NOT NULL DEFAULT '{}';
+                ALTER TABLE agent_turns ADD COLUMN IF NOT EXISTS image_urls TEXT[] NOT NULL DEFAULT '{}';
                 CREATE TABLE IF NOT EXISTS delivery_tasks (
                     task_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                     trigger_message_id UUID NOT NULL REFERENCES messages(message_id),
@@ -314,7 +335,9 @@ class ConversationRepository:
                     ADD COLUMN IF NOT EXISTS human_message_id UUID,
                     ADD COLUMN IF NOT EXISTS staff_shop_id TEXT,
                     ADD COLUMN IF NOT EXISTS staff_agent_id TEXT,
-                    ADD COLUMN IF NOT EXISTS staff_client_message_id TEXT;
+                    ADD COLUMN IF NOT EXISTS staff_client_message_id TEXT,
+                    ADD COLUMN IF NOT EXISTS copilot_suggestion_id BIGINT,
+                    ADD COLUMN IF NOT EXISTS copilot_action TEXT;
                 CREATE UNIQUE INDEX IF NOT EXISTS delivery_tasks_human_operation
                     ON delivery_tasks (conversation_id, staff_shop_id, staff_agent_id, staff_client_message_id)
                     WHERE purpose = 'human_reply';
@@ -407,7 +430,9 @@ class ConversationRepository:
                 );
                 """)
             catalog.initialize_catalog(connection)
-            wechat_kf.initialize_wechat_kf(connection)
+            copilot.initialize_copilot(connection)
+            drafts.initialize_drafts(connection)
+            staff_auth.initialize_staff_auth(connection)
             if seed_demo:
                 self._seed_demo(connection)
             connection.execute("""
@@ -481,6 +506,28 @@ class ConversationRepository:
         if pool is not None:
             pool.close()
 
+    def ensure_staff_user(
+        self, username: str, password: str, shop_id: str, display_name: str, role: str = "owner",
+    ) -> bool:
+        with self._connect() as connection:
+            return staff_auth.ensure_user(connection, username, password, shop_id, display_name, role)
+
+    def authenticate_staff(self, username: str, password: str) -> StaffAccount | None:
+        with self._connect() as connection:
+            return staff_auth.authenticate(connection, username, password)
+
+    def create_staff_session(self, user_id: int, lifetime: timedelta) -> str:
+        with self._connect() as connection:
+            return staff_auth.create_session(connection, user_id, lifetime)
+
+    def read_staff_session(self, token: str) -> StaffAccount | None:
+        with self._connect() as connection:
+            return staff_auth.read_session(connection, token)
+
+    def delete_staff_session(self, token: str) -> None:
+        with self._connect() as connection:
+            staff_auth.delete_session(connection, token)
+
     @contextmanager
     def _connect(self) -> Iterator[Connection[DictRow]]:
         with self._get_pool().connection() as connection:
@@ -537,16 +584,15 @@ class ConversationRepository:
         *,
         order_request: OrderLookupRequest = OrderLookupRequest(),
         agent_turn_seconds: float | None = None,
+        debounce_seconds: float = 0.0,
         product_selection: ProductSelection | None = None,
+        item_card: ItemCardPayload | None = None,
+        image_urls: Sequence[str] = (),
         widget_token_hash: bytes | None = None,
-        wechat_target: WeChatTarget | None = None,
     ) -> UUID:
         with self._connect() as connection:
             reception = self._require_conversation(connection, conversation_id, for_update=True)
-            if wechat_target is None:
-                self._require_widget_access(connection, conversation_id, widget_token_hash)
-            elif wechat_kf.target_for_conversation(connection, conversation_id) != wechat_target:
-                raise ConversationNotFoundError(conversation_id)
+            self._require_widget_access(connection, conversation_id, widget_token_hash)
             existing = connection.execute(
                 """SELECT message_id, text FROM messages
                    WHERE conversation_id = %s AND client_message_id = %s""",
@@ -558,110 +604,123 @@ class ConversationRepository:
                 return existing["message_id"]
 
             self._insert_message(connection, conversation_id, inbound)
+            scope = self._read_conversation_scope(connection, conversation_id)
+            if item_card is not None and scope.shop_id:
+                catalog.bind_item_card(
+                    connection,
+                    conversation_id,
+                    scope.shop_id,
+                    product_id=item_card.product_id,
+                    source_url=str(item_card.source_url) if item_card.source_url else None,
+                    title=item_card.title,
+                    compare=item_card.compare,
+                )
             if reception.reception_mode != "auto" or not self._auto_reply_enabled(connection, conversation_id):
                 return inbound.message_id
-            if wechat_target is not None:
-                if requests_human(inbound.text) or intent in ("order", "return_policy"):
-                    self._pause_wechat(connection, conversation_id)
-                else:
-                    reply = catalog.answer_product_message(connection, conversation_id, wechat_target.account.shop_id, inbound.text)
-                    text = reply.text if reply else "请告诉我你想咨询哪件商品，也可以发来商品链接。"
-                    self._enqueue_delivery(
-                        connection, conversation_id, inbound.message_id, text, reception.reception_version,
-                        reply.evidence_ids if reply else (),
-                    )
-                return inbound.message_id
+            cleaned_images = [str(url).strip() for url in image_urls if str(url).strip()][:4]
             if agent_turn_seconds is not None:
+                wait_seconds = max(0.0, float(debounce_seconds))
+                ready_at = inbound.created_at + timedelta(seconds=wait_seconds)
+                deadline = ready_at + timedelta(seconds=agent_turn_seconds)
+                if wait_seconds > 0:
+                    pending = connection.execute(
+                        """SELECT task_id, COALESCE(merged_text, '') AS merged_text,
+                                  merged_message_ids, image_urls, trigger_message_id
+                           FROM agent_turns
+                           WHERE conversation_id = %s AND status = 'pending'
+                             AND reception_version = %s AND deadline > clock_timestamp()
+                           ORDER BY task_id DESC LIMIT 1 FOR UPDATE""",
+                        (conversation_id, reception.reception_version),
+                    ).fetchone()
+                    if pending is not None:
+                        base_text = pending["merged_text"]
+                        if not base_text:
+                            orig = connection.execute(
+                                "SELECT text FROM messages WHERE message_id = %s",
+                                (pending["trigger_message_id"],),
+                            ).fetchone()
+                            base_text = orig["text"] if orig else ""
+                        combined_text = (base_text + "\n" + inbound.text).strip()[:2000]
+                        merged_ids = list(pending["merged_message_ids"] or [pending["trigger_message_id"]])
+                        merged_ids.append(inbound.message_id)
+                        merged_images = list(dict.fromkeys([*(pending["image_urls"] or []), *cleaned_images]))[:4]
+                        connection.execute(
+                            """UPDATE agent_turns
+                               SET merged_text = %s,
+                                   merged_message_ids = %s,
+                                   image_urls = %s,
+                                   ready_at = %s,
+                                   deadline = %s
+                               WHERE task_id = %s""",
+                            (combined_text, merged_ids, merged_images, ready_at, deadline, pending["task_id"]),
+                        )
+                        return inbound.message_id
                 connection.execute(
-                    """INSERT INTO agent_turns (trigger_message_id, conversation_id, deadline, reception_version)
-                       VALUES (%s, %s, %s, %s)""",
-                    (inbound.message_id, conversation_id, inbound.created_at + timedelta(seconds=agent_turn_seconds),
-                     reception.reception_version),
+                    """INSERT INTO agent_turns (
+                           trigger_message_id, conversation_id, deadline, reception_version,
+                           ready_at, merged_text, merged_message_ids, image_urls
+                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (
+                        inbound.message_id, conversation_id, deadline, reception.reception_version,
+                        ready_at, inbound.text, [inbound.message_id], cleaned_images,
+                    ),
                 )
                 return inbound.message_id
 
+            operation_mode = copilot.get_shop_operation_mode(connection, scope.shop_id)
             if product_selection is not None:
                 text = self._select_product(connection, conversation_id, product_selection)
-                self._enqueue_delivery(connection, conversation_id, inbound.message_id, text, reception.reception_version)
+                if operation_mode == "auto":
+                    self._enqueue_delivery(connection, conversation_id, inbound.message_id, text, reception.reception_version)
+                elif scope.shop_id:
+                    copilot.record_suggestion(
+                        connection, conversation_id=conversation_id, shop_id=scope.shop_id,
+                        trigger_message_id=inbound.message_id, turn_task_id=None, operation_mode=operation_mode,
+                        triage_tag="pre_sale_auto_safe", priority="normal", action="reply",
+                        summary="买家切换演示商品", draft_text=text, handoff_reason=None, image_summary=None,
+                        evidence_ids=(), safety_blocked=False, status="pending" if operation_mode == "copilot" else "dismissed",
+                    )
                 return inbound.message_id
 
             if intent not in ("order", "previous_product", "return_policy"):
-                scope = self._read_conversation_scope(connection, conversation_id)
                 reply = catalog.answer_product_message(connection, conversation_id, scope.shop_id, inbound.text)
                 if reply is not None:
-                    self._enqueue_delivery(
-                        connection, conversation_id, inbound.message_id, reply.text, reception.reception_version,
-                        reply.evidence_ids,
-                    )
+                    if operation_mode == "auto":
+                        self._enqueue_delivery(
+                            connection, conversation_id, inbound.message_id, reply.text, reception.reception_version,
+                            reply.evidence_ids,
+                        )
+                    elif scope.shop_id:
+                        copilot.record_suggestion(
+                            connection, conversation_id=conversation_id, shop_id=scope.shop_id,
+                            trigger_message_id=inbound.message_id, turn_task_id=None, operation_mode=operation_mode,
+                            triage_tag="pre_sale_auto_safe", priority="normal",
+                            action="clarify" if reply.clarify else "reply",
+                            summary="商品知识库匹配建议", draft_text=reply.text, handoff_reason=None, image_summary=None,
+                            evidence_ids=reply.evidence_ids, safety_blocked=False,
+                            status="pending" if operation_mode == "copilot" else "dismissed",
+                        )
                     return inbound.message_id
 
             result = self._read_reply_data(connection, conversation_id, intent, order_request)
             if result is not None:
                 if isinstance(result, OrderLookup):
                     self._remember_order_lookup(connection, conversation_id, result, order_request)
-                self._enqueue_delivery(
-                    connection, conversation_id, inbound.message_id, build_reply_text(result), reception.reception_version
-                )
+                reply_text = build_reply_text(result)
+                if operation_mode == "auto":
+                    self._enqueue_delivery(
+                        connection, conversation_id, inbound.message_id, reply_text, reception.reception_version
+                    )
+                elif scope.shop_id:
+                    copilot.record_suggestion(
+                        connection, conversation_id=conversation_id, shop_id=scope.shop_id,
+                        trigger_message_id=inbound.message_id, turn_task_id=None, operation_mode=operation_mode,
+                        triage_tag="pre_sale_auto_safe", priority="normal", action="reply",
+                        summary="规则引擎生成建议", draft_text=reply_text, handoff_reason=None, image_summary=None,
+                        evidence_ids=(), safety_blocked=False,
+                        status="pending" if operation_mode == "copilot" else "dismissed",
+                    )
             return inbound.message_id
-
-    def activate_wechat(self, account: WeChatAccount) -> None:
-        with self._connect() as connection:
-            wechat_kf.activate_account(connection, account)
-
-    def notify_wechat(self, account: WeChatAccount, callback_token: str) -> None:
-        with self._connect() as connection:
-            wechat_kf.note_notification(connection, account, callback_token)
-
-    def claim_wechat_sync(self, account: WeChatAccount) -> WeChatSync | None:
-        with self._connect() as connection:
-            return wechat_kf.claim_sync(connection, account)
-
-    def finish_wechat_sync(
-        self, account: WeChatAccount, sync: WeChatSync, cursor: str | None, *, more: bool, retry: bool,
-    ) -> None:
-        with self._connect() as connection:
-            wechat_kf.finish_sync(connection, account, sync, cursor, more=more, retry=retry)
-
-    def create_wechat_conversation(self, target: WeChatTarget) -> UUID:
-        with self._connect() as connection:
-            return wechat_kf.create_conversation(connection, target)
-
-    @staticmethod
-    def _pause_wechat(connection: Connection[DictRow], conversation_id: UUID) -> None:
-        connection.execute(
-            """UPDATE conversations SET reception_mode = 'waiting_human', reception_version = reception_version + 1
-               WHERE conversation_id = %s AND reception_mode = 'auto'""",
-            (conversation_id,),
-        )
-        connection.execute(
-            """UPDATE delivery_tasks SET status = 'canceled', last_error = 'human_takeover', finished_at = clock_timestamp()
-               WHERE conversation_id = %s AND purpose = 'auto_reply' AND status = 'pending'""",
-            (conversation_id,),
-        )
-
-    def pause_wechat_conversation(self, target: WeChatTarget) -> None:
-        with self._connect() as connection:
-            conversation_id = wechat_kf.create_conversation(connection, target)
-            self._require_conversation(connection, conversation_id, for_update=True)
-            self._pause_wechat(connection, conversation_id)
-
-    def record_wechat_failure(self, target: WeChatTarget, message_id: str) -> None:
-        with self._connect() as connection:
-            conversation_id = wechat_kf.find_conversation(connection, target)
-            if conversation_id is None:
-                return
-            self._require_conversation(connection, conversation_id, for_update=True)
-            connection.execute(
-                """UPDATE delivery_tasks SET status = 'failed', last_error = 'wechat_reported_failure',
-                          finished_at = clock_timestamp()
-                   WHERE conversation_id = %s AND channel_message_id = %s AND status IN ('dispatching', 'sent', 'unknown')""",
-                (conversation_id, message_id),
-            )
-            connection.execute(
-                """UPDATE messages SET delivery_status = 'failed' WHERE conversation_id = %s
-                   AND direction = 'outbound' AND channel_message_id = %s""",
-                (conversation_id, message_id),
-            )
 
     def take_over_conversation(self, conversation_id: UUID, shop_id: str, agent_id: str) -> ConversationReception:
         with self._connect() as connection:
@@ -712,30 +771,51 @@ class ConversationRepository:
         text: str,
     ) -> UUID:
         with self._connect() as connection:
-            reception = self._require_staff_conversation(connection, conversation_id, shop_id)
-            if wechat_kf.target_for_conversation(connection, conversation_id) is not None:
-                raise ReceptionConflictError(conversation_id)
-            existing = connection.execute(
-                """SELECT human_message_id, text, reception_version FROM delivery_tasks
-                   WHERE conversation_id = %s AND staff_shop_id = %s AND staff_agent_id = %s
-                     AND staff_client_message_id = %s AND purpose = 'human_reply'""",
-                (conversation_id, shop_id, agent_id, client_message_id),
-            ).fetchone()
-            if existing is not None:
-                if (existing["text"], existing["reception_version"]) != (text, reception_version):
-                    raise DuplicateMessageConflictError(client_message_id)
-                return existing["human_message_id"]
-
-            self._require_current_assignment(reception, agent_id, reception_version)
-            message_id = uuid4()
-            connection.execute(
-                """INSERT INTO delivery_tasks (
-                       conversation_id, purpose, text, reception_version, human_message_id,
-                       staff_shop_id, staff_agent_id, staff_client_message_id
-                   ) VALUES (%s, 'human_reply', %s, %s, %s, %s, %s, %s)""",
-                (conversation_id, text, reception_version, message_id, shop_id, agent_id, client_message_id),
+            message_id, _ = self._enqueue_human_in_transaction(
+                connection, conversation_id, shop_id, agent_id, reception_version, client_message_id, text,
             )
             return message_id
+
+    def _enqueue_human_in_transaction(
+        self,
+        connection: Connection[DictRow],
+        conversation_id: UUID,
+        shop_id: str,
+        agent_id: str,
+        reception_version: int,
+        client_message_id: str,
+        text: str,
+        *,
+        suggestion_id: int | None = None,
+        action: str | None = None,
+    ) -> tuple[UUID, bool]:
+        """Return (message ID, created). The conversation row serializes send and takeover."""
+        reception = self._require_staff_conversation(connection, conversation_id, shop_id)
+        existing = connection.execute(
+            """SELECT human_message_id, text, reception_version, copilot_suggestion_id, copilot_action
+               FROM delivery_tasks
+               WHERE conversation_id = %s AND staff_shop_id = %s AND staff_agent_id = %s
+                 AND staff_client_message_id = %s AND purpose = 'human_reply'""",
+            (conversation_id, shop_id, agent_id, client_message_id),
+        ).fetchone()
+        if existing is not None:
+            prior = (existing["text"], existing["reception_version"],
+                     existing["copilot_suggestion_id"], existing["copilot_action"])
+            if prior != (text, reception_version, suggestion_id, action):
+                raise DuplicateMessageConflictError(client_message_id)
+            return existing["human_message_id"], False
+
+        self._require_current_assignment(reception, agent_id, reception_version)
+        message_id = uuid4()
+        connection.execute(
+            """INSERT INTO delivery_tasks (
+                   conversation_id, purpose, text, reception_version, human_message_id,
+                   staff_shop_id, staff_agent_id, staff_client_message_id, copilot_suggestion_id, copilot_action
+               ) VALUES (%s, 'human_reply', %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (conversation_id, text, reception_version, message_id, shop_id, agent_id, client_message_id,
+             suggestion_id, action),
+        )
+        return message_id, True
 
     def resume_auto(
         self, conversation_id: UUID, shop_id: str, agent_id: str, reception_version: int
@@ -763,7 +843,7 @@ class ConversationRepository:
             raise ConversationNotFoundError(conversation_id)
         if not scope.is_demo_customer and connection.execute(
             "SELECT 1 FROM widget_sessions WHERE conversation_id = %s", (conversation_id,),
-        ).fetchone() is None and wechat_kf.target_for_conversation(connection, conversation_id) is None:
+        ).fetchone() is None:
             raise ConversationNotFoundError(conversation_id)
         return reception
 
@@ -822,6 +902,115 @@ class ConversationRepository:
         with self._connect() as connection:
             return catalog.resolve_turn_knowledge(connection, conversation_id, shop_id, text)
 
+    def get_context_catalog_products(self, conversation_id: UUID, shop_id: str | None) -> list[CatalogProduct]:
+        with self._connect() as connection:
+            return catalog.get_context_products(connection, conversation_id, shop_id)
+
+    def list_recent_history(self, conversation_id: UUID, *, limit: int = 10) -> tuple[dict[str, str], ...]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT source, text FROM (
+                       SELECT sequence, source, text FROM messages
+                       WHERE conversation_id = %s
+                       ORDER BY sequence DESC
+                       LIMIT %s
+                   ) recent ORDER BY sequence ASC""",
+                (conversation_id, limit),
+            ).fetchall()
+            return tuple(
+                {"role": "customer" if row["source"] == "customer" else "assistant", "text": row["text"]}
+                for row in rows
+            )
+
+    def get_shop_operation_mode(self, shop_id: str) -> OperationMode:
+        with self._connect() as connection:
+            return copilot.get_shop_operation_mode(connection, shop_id)
+
+    def set_shop_operation_mode(self, shop_id: str, mode: OperationMode) -> None:
+        with self._connect() as connection:
+            copilot.set_shop_operation_mode(connection, shop_id, mode)
+
+    def read_copilot_conversation(self, conversation_id: UUID, shop_id: str, *, limit: int = 20) -> dict:
+        with self._connect() as connection:
+            self._require_staff_conversation(connection, conversation_id, shop_id)
+            mode = copilot.get_shop_operation_mode(connection, shop_id)
+            bound = catalog.get_context_products(connection, conversation_id, shop_id)
+            items = copilot.list_suggestions(connection, conversation_id, shop_id, limit=limit)
+            return {
+                "conversation_id": conversation_id,
+                "operation_mode": mode,
+                "bound_products": [
+                    {
+                        "product_id": p.product_id,
+                        "version": p.version,
+                        "title": p.title,
+                        "source_url": str(p.source_url),
+                    }
+                    for p in bound
+                ],
+                "latest": items[0] if items else None,
+                "items": items,
+            }
+
+    def adopt_copilot_suggestion(
+        self,
+        suggestion_id: int,
+        shop_id: str,
+        agent_id: str,
+        *,
+        action: str,
+        final_text: str | None = None,
+    ) -> CopilotSuggestionItem | None:
+        with self._connect() as connection:
+            return copilot.adopt_suggestion(
+                connection, suggestion_id, shop_id, agent_id, action=action, final_text=final_text,
+            )
+
+    def adopt_and_enqueue_copilot(
+        self, suggestion_id: int, shop_id: str, agent_id: str, *,
+        action: Literal["adopted", "edited"], final_text: str | None,
+        reception_version: int, client_message_id: str,
+    ) -> tuple[CopilotSuggestionItem, UUID]:
+        """Atomically save the decision and queue one human reply, never a channel receipt."""
+        with self._connect() as connection:
+            lookup = "SELECT * FROM copilot_suggestions WHERE suggestion_id = %s AND shop_id = %s"
+            args = (suggestion_id, shop_id)
+            row = connection.execute(lookup, args).fetchone()
+            if row is None:
+                raise ConversationNotFoundError(suggestion_id)
+            text = final_text or row["draft_text"]
+            if not text or not text.strip():
+                raise MissingSuggestionTextError(suggestion_id)
+            message_id, created = self._enqueue_human_in_transaction(
+                connection, row["conversation_id"], shop_id, agent_id, reception_version,
+                client_message_id, text, suggestion_id=suggestion_id, action=action,
+            )
+            if created:
+                suggestion = copilot.adopt_suggestion(
+                    connection, suggestion_id, shop_id, agent_id, action=action, final_text=text,
+                )
+            else:
+                # A retry must not overwrite a newer decision or its audit timestamp.
+                current = connection.execute(lookup, args).fetchone()
+                suggestion = CopilotSuggestionItem.model_validate(current) if current is not None else None
+            if suggestion is None:
+                raise ConversationNotFoundError(suggestion_id)
+            return suggestion, message_id
+
+    def promote_reply_to_product_faq(
+        self,
+        shop_id: str,
+        agent_id: str,
+        product_id: UUID,
+        fact: CatalogFact,
+        *,
+        expected_version: int | None = None,
+    ) -> CatalogProduct:
+        with self._connect() as connection:
+            return catalog.append_product_faq(
+                connection, shop_id, agent_id, product_id, fact, expected_version=expected_version,
+            )
+
     def read_desk_overview(self, shop_id: str) -> DictRow:
         with self._connect() as connection:
             row = connection.execute(
@@ -846,6 +1035,12 @@ class ConversationRepository:
     def publish_catalog_product(self, shop_id: str, agent_id: str, draft: CatalogPublish) -> CatalogProduct:
         with self._connect() as connection:
             return catalog.publish_product(connection, shop_id, agent_id, draft)
+
+    def publish_catalog_batch(self, shop_id: str, agent_id: str, drafts: list[CatalogPublish]) -> list[CatalogProduct]:
+        # Stable lock order prevents batches from locking the same products in opposite orders.
+        with self._connect() as connection:
+            return [catalog.publish_product(connection, shop_id, agent_id, draft)
+                    for draft in sorted(drafts, key=lambda item: item.product_key)]
 
     def read_desk_settings(self, shop_id: str) -> DictRow:
         with self._connect() as connection:
@@ -946,10 +1141,13 @@ class ConversationRepository:
                 """UPDATE agent_turns turn SET status = 'processing'
                    FROM messages message
                    WHERE message.message_id = turn.trigger_message_id AND turn.status = 'pending'
+                     AND turn.ready_at <= clock_timestamp()
                      AND turn.deadline > clock_timestamp() AND turn.task_id = (
                        SELECT pending.task_id FROM agent_turns pending
                        JOIN conversations conversation USING (conversation_id)
-                       WHERE pending.status = 'pending' AND pending.deadline > statement_timestamp()
+                       WHERE pending.status = 'pending'
+                         AND pending.ready_at <= statement_timestamp()
+                         AND pending.deadline > statement_timestamp()
                          AND conversation.reception_mode = 'auto'
                          AND pending.reception_version = conversation.reception_version
                          AND NOT EXISTS (
@@ -965,13 +1163,27 @@ class ConversationRepository:
                        ORDER BY pending.task_id
                        LIMIT 1 FOR UPDATE OF conversation SKIP LOCKED
                    )
-                    RETURNING turn.task_id, turn.conversation_id, message.text,
-                              message.created_at AS received_at, turn.deadline, turn.reception_version"""
+                    RETURNING turn.task_id, turn.conversation_id,
+                              COALESCE(turn.merged_text, message.text) AS text,
+                              message.created_at AS received_at, turn.deadline, turn.reception_version,
+                              turn.image_urls, turn.merged_message_ids"""
             ).fetchone()
             if row is None:
                 return None
             scope = self._read_conversation_scope(connection, row["conversation_id"])
-            return AgentTurnTask(**row, scope=scope)
+            mode = copilot.get_shop_operation_mode(connection, scope.shop_id)
+            return AgentTurnTask(
+                task_id=row["task_id"],
+                conversation_id=row["conversation_id"],
+                text=row["text"],
+                received_at=row["received_at"],
+                deadline=row["deadline"],
+                reception_version=row["reception_version"],
+                scope=scope,
+                image_urls=tuple(row["image_urls"] or ()),
+                merged_message_ids=tuple(row["merged_message_ids"] or ()),
+                operation_mode=mode,
+            )
 
     @staticmethod
     def _read_conversation_scope(connection: Connection[DictRow], conversation_id: UUID) -> ConversationScope:
@@ -1123,7 +1335,37 @@ class ConversationRepository:
             delivery_text = resolution.delivery_text
             if resolution.product_selection is not None:
                 delivery_text = self._select_product(connection, task.conversation_id, resolution.product_selection)
-            if delivery_text is None:
+            operation_mode = copilot.get_shop_operation_mode(connection, task.scope.shop_id)
+            should_deliver = delivery_text is not None and operation_mode == "auto"
+            if task.scope.shop_id:
+                suggestion_status = (
+                    "auto_sent" if should_deliver
+                    else ("dismissed" if operation_mode == "shadow" else "pending")
+                )
+                copilot.record_suggestion(
+                    connection,
+                    conversation_id=task.conversation_id,
+                    shop_id=task.scope.shop_id,
+                    trigger_message_id=claimed["trigger_message_id"],
+                    turn_task_id=task.task_id,
+                    operation_mode=operation_mode,
+                    triage_tag=resolution.triage_tag,
+                    priority=resolution.priority,
+                    action=resolution.action,
+                    summary=resolution.summary or (resolution.handoff_reason or "本轮 AI 接待建议"),
+                    draft_text=resolution.draft_text or delivery_text,
+                    handoff_reason=resolution.handoff_reason,
+                    image_summary=resolution.image_summary,
+                    evidence_ids=resolution.evidence_ids,
+                    safety_blocked=resolution.safety_blocked,
+                    status=suggestion_status,
+                )
+            if resolution.mark_waiting_human and reception.reception_mode == "auto":
+                connection.execute(
+                    "UPDATE conversations SET reception_mode = 'waiting_human' WHERE conversation_id = %s",
+                    (task.conversation_id,),
+                )
+            if not should_deliver:
                 return True
             if isinstance(current, OrderLookup):
                 self._remember_order_lookup(connection, task.conversation_id, current, order_request)
@@ -1236,16 +1478,7 @@ class ConversationRepository:
                     (row["task_id"],),
                 )
                 return None
-            wechat_target = wechat_kf.target_for_conversation(connection, row["conversation_id"])
-            if wechat_target is None:
-                return DeliveryTask(**row)
-            request_id = uuid5(NAMESPACE_URL, f"bussinessagent:wechat-kf:{row['conversation_id']}:{row['task_id']}").hex
-            connection.execute(
-                """UPDATE delivery_tasks SET channel_message_id = %s,
-                          dispatch_deadline = statement_timestamp() + INTERVAL '20 seconds' WHERE task_id = %s""",
-                (request_id, row["task_id"]),
-            )
-            return DeliveryTask(**row, wechat_target=wechat_target, wechat_message_id=request_id)
+            return DeliveryTask(**row)
 
     def finish_delivery(
         self,
@@ -1420,6 +1653,39 @@ class ConversationRepository:
             large_width_cm=row["large_width_cm"],
         )
 
+    def list_listing_drafts(
+        self,
+        shop_id: str,
+        *,
+        status: DraftStatus | None = None,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> list[ListingDraftItem]:
+        with self._connect() as connection:
+            return drafts.list_drafts(connection, shop_id, status=status, limit=limit, offset=offset)
+
+    def create_listing_draft(
+        self, shop_id: str, agent_id: str, payload: ListingDraftCreate,
+    ) -> ListingDraftItem:
+        with self._connect() as connection:
+            return drafts.create_draft(connection, shop_id, agent_id, payload)
+
+    def update_listing_draft(
+        self, shop_id: str, draft_id: UUID, payload: ListingDraftUpdate,
+    ) -> ListingDraftItem:
+        with self._connect() as connection:
+            return drafts.update_draft(connection, shop_id, draft_id, payload)
+
+    def delete_listing_draft(self, shop_id: str, draft_id: UUID) -> None:
+        with self._connect() as connection:
+            drafts.delete_draft(connection, shop_id, draft_id)
+
+    def promote_listing_draft(
+        self, shop_id: str, agent_id: str, draft_id: UUID, payload: ListingDraftPromote,
+    ) -> tuple[ListingDraftItem, CatalogProduct]:
+        with self._connect() as connection:
+            return drafts.promote_draft_to_catalog(connection, shop_id, agent_id, draft_id, payload)
+
     def list_messages(self, conversation_id: UUID, *, widget_token_hash: bytes | None = None) -> list[MessageRecord]:
         with self._connect() as connection:
             self._require_conversation(connection, conversation_id)
@@ -1458,8 +1724,6 @@ class ConversationRepository:
             (conversation_id,),
         ).fetchone()
         if session is None and widget_token_hash is None:
-            if wechat_kf.target_for_conversation(connection, conversation_id) is not None:
-                raise ConversationNotFoundError(conversation_id)
             return
         if session is None or widget_token_hash is None or not compare_digest(session["token_hash"], widget_token_hash):
             raise ConversationNotFoundError(conversation_id)

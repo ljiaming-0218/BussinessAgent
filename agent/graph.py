@@ -17,6 +17,7 @@ from memory.context import parse_order_lookup, requests_human
 from schemas.agent_decision import AgentDecision, AgentScene
 from schemas.messages import NonBlankString
 
+from .l1_triage import check_outbound_safety
 from .retrieval import KnowledgeEntry, retrieve_knowledge
 from .tools import OrderLookup, OrderLookupRequest, OrderLookupResult, OrderLookupScope, SupportEvidence
 
@@ -33,6 +34,9 @@ class AgentTurn(BaseModel):
     verified_customer_id: NonBlankString | None = None
     awaiting_order_choice: bool = False
     return_policy: SupportEvidence | None = None
+    recent_history: tuple[dict[str, str], ...] = ()
+    buyer_slots: dict[str, str] = Field(default_factory=dict)
+    buyer_image_summary: str | None = None
     received_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
     deadline: AwareDatetime | None = None
 
@@ -215,16 +219,21 @@ def build_agent_graph(
     async def generate(state: AgentState) -> dict:
         if monotonic() >= state["deadline"]:
             return {"handoff_reason": "本轮接待已超过处理时限"}
+        turn = state["turn"]
+        user_payload: dict[str, object] = {
+            "scene": state["scene"],
+            "customer_message": turn.text,
+            "evidence": [item.model_dump() for item in state["evidence"]],
+        }
+        if turn.recent_history:
+            user_payload["recent_history"] = list(turn.recent_history)
+        if turn.buyer_slots:
+            user_payload["buyer_slots"] = turn.buyer_slots
+        if turn.buyer_image_summary:
+            user_payload["buyer_image_summary"] = turn.buyer_image_summary
         request = ModelRequest(
             system_prompt=prompts[state["scene"]],
-            user_content=json.dumps(
-                {
-                    "scene": state["scene"],
-                    "customer_message": state["turn"].text,
-                    "evidence": [item.model_dump() for item in state["evidence"]],
-                },
-                ensure_ascii=False,
-            ),
+            user_content=json.dumps(user_payload, ensure_ascii=False),
             max_output_tokens=limits.output_tokens,
         )
         try:
@@ -261,6 +270,10 @@ def build_agent_graph(
         known_ids = {item.evidence_id for item in state["evidence"]}
         if set(decision.evidence_ids) - known_ids or (decision.action == "reply" and not decision.evidence_ids):
             return {"handoff_reason": "回复缺少本轮授权证据，请人工核实"}
+        if decision.text:
+            safety = check_outbound_safety(decision.text)
+            if safety.blocked:
+                return {"handoff_reason": safety.reason or "出站内容命中安全拦截红线，请人工核实"}
         return {"decision": decision}
 
     def handoff(state: AgentState) -> dict:
