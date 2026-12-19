@@ -217,8 +217,11 @@
     el.classList.toggle("error", isError);
   }
 
-  async function fillDraftToPage(draft, btn) {
-    btn.disabled = true;
+  const targetDraftId = new URLSearchParams(window.location.search).get("ba_draft_id") || "";
+  let autoFilledDraftId = null;
+
+  async function fillDraftToPage(draft, btn = null) {
+    if (btn) btn.disabled = true;
     setStatus(`正在回填「${draft.title.slice(0, 18)}」到闲鱼发布页…`);
     const descField = findDescriptionField();
     const descOk = setNativeValue(descField, buildPublishBodyText(draft));
@@ -226,7 +229,7 @@
     const priceInput = findPriceInput();
     const priceOk = priceYuan && priceInput ? setNativeValue(priceInput, priceYuan) : false;
     const imgRes = await injectDraftImages(draft.image_urls || []);
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
 
     const parts = [
       `文案${descOk ? " ✓" : "（未定位到描述框，已复制到剪贴板请粘贴）"}`,
@@ -245,6 +248,21 @@
     setStatus(`回填完成：${parts.join("，")}。\n请核对分类/发货地/运费后手动点击「发布」，发布后可在下方把新链接转正入客服库。`);
   }
 
+  function scheduleAutoFillForTarget(draft) {
+    if (!draft || autoFilledDraftId === draft.draft_id) return;
+    let attempts = 0;
+    const timer = setInterval(() => {
+      attempts += 1;
+      const descField = findDescriptionField();
+      if (descField || attempts >= 10) {
+        clearInterval(timer);
+        if (autoFilledDraftId === draft.draft_id) return;
+        autoFilledDraftId = draft.draft_id;
+        void fillDraftToPage(draft, null);
+      }
+    }, 300);
+  }
+
   function renderDrafts(items) {
     const list = $("ba-list");
     list.replaceChildren();
@@ -252,11 +270,19 @@
       setStatus("暂无待上架草稿。去 1688 / 淘宝 / 闲鱼商品页点击「存为待上架草稿」即可出现在这里。");
       return;
     }
-    setStatus(`共 ${items.length} 条草稿，点击「一键回填」即可填入当前发布页。`);
+    const ordered = targetDraftId
+      ? [...items].sort((a, b) => Number(b.draft_id === targetDraftId) - Number(a.draft_id === targetDraftId))
+      : items;
+    setStatus(`共 ${ordered.length} 条草稿，点击「一键回填」即可填入当前发布页。`);
 
-    for (const draft of items) {
+    for (const draft of ordered) {
       const card = document.createElement("div");
       card.className = "card";
+      if (targetDraftId && draft.draft_id === targetDraftId) {
+        card.style.border = "2px solid #1d4ed8";
+        card.style.background = "#eff6ff";
+        scheduleAutoFillForTarget(draft);
+      }
 
       const top = document.createElement("div");
       top.className = "card-top";

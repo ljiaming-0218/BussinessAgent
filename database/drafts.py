@@ -61,6 +61,40 @@ def initialize_drafts(connection: Connection[DictRow]) -> None:
 def create_draft(
     connection: Connection[DictRow], shop_id: str, agent_id: str, payload: ListingDraftCreate,
 ) -> ListingDraftItem:
+    canonical_url = str(payload.source_url).partition("#")[0]
+    existing = connection.execute(
+        """SELECT draft_id FROM listing_drafts
+           WHERE shop_id = %s AND source_url = %s AND status = 'draft'
+           ORDER BY updated_at DESC LIMIT 1""",
+        (shop_id, canonical_url),
+    ).fetchone()
+    if existing is not None:
+        row = connection.execute(
+            """UPDATE listing_drafts
+               SET source_platform = %s, seller_id = %s, seller_nick = %s,
+                   title = %s, description = %s, cost_fen = %s, price_fen = %s,
+                   image_urls = %s, skus = %s, updated_at = clock_timestamp()
+               WHERE shop_id = %s AND draft_id = %s
+               RETURNING draft_id, shop_id, source_platform, source_url, seller_id, seller_nick,
+                         title, description, cost_fen, price_fen, image_urls, skus,
+                         status, published_url, created_at, updated_at""",
+            (
+                payload.source_platform,
+                payload.seller_id,
+                payload.seller_nick,
+                payload.title,
+                payload.description,
+                payload.cost_fen,
+                payload.price_fen,
+                Jsonb([str(u) for u in payload.image_urls]),
+                Jsonb([sku.model_dump(mode="json") for sku in payload.skus]),
+                shop_id,
+                existing["draft_id"],
+            ),
+        ).fetchone()
+        assert row is not None
+        return _draft(row)
+
     draft_id = uuid4()
     row = connection.execute(
         """INSERT INTO listing_drafts (
@@ -74,7 +108,7 @@ def create_draft(
             draft_id,
             shop_id,
             payload.source_platform,
-            str(payload.source_url).partition("#")[0],
+            canonical_url,
             payload.seller_id,
             payload.seller_nick,
             payload.title,

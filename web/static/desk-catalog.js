@@ -73,7 +73,150 @@ function resetCatalog() {
     byId("catalog-list-status").hidden = true;
     setCatalogEditor();
     byId("catalog-editor").hidden = true;
+    if (byId("drafts-list")) byId("drafts-list").replaceChildren();
+    showStatus("drafts-status");
+    switchCatalogTab("kb");
     lockCatalog(false);
+}
+
+const draftPlatformLabels = {goofish: "闲鱼", "1688": "1688", taobao: "淘宝", tmall: "天猫", other: "外部"};
+
+function formatFen(fen) {
+    if (typeof fen !== "number" || !Number.isFinite(fen)) return "";
+    return fen % 100 === 0 ? `¥${fen / 100}` : `¥${(fen / 100).toFixed(2).replace(/0$/, "")}`;
+}
+
+function switchCatalogTab(tab) {
+    const isDrafts = tab === "drafts";
+    const kbTab = byId("catalog-tab-kb");
+    const draftsTab = byId("catalog-tab-drafts");
+    const kbPane = byId("catalog-kb-pane");
+    const draftsPane = byId("catalog-drafts-pane");
+    if (!kbTab || !draftsTab || !kbPane || !draftsPane) return;
+    kbTab.setAttribute("aria-selected", String(!isDrafts));
+    draftsTab.setAttribute("aria-selected", String(isDrafts));
+    kbPane.hidden = isDrafts;
+    draftsPane.hidden = !isDrafts;
+    byId("catalog-new").hidden = isDrafts;
+    if (isDrafts) void loadDrafts();
+}
+
+async function loadDrafts() {
+    const list = byId("drafts-list");
+    if (!list) return;
+    const requestSession = session;
+    showStatus("drafts-status", "正在加载待上架区域…");
+    try {
+        const page = await api("/desk/drafts?limit=50");
+        if (requestSession !== session) return;
+        list.replaceChildren();
+        if (!page.items.length) {
+            showStatus("drafts-status", "待上架区域为空。逛非本店闲鱼 / 1688 / 淘宝时存入草稿，或在知识库点「移入待上架」。");
+            return;
+        }
+        showStatus("drafts-status", `共 ${page.items.length} 件草稿。`);
+        for (const draft of page.items) {
+            const card = element("div", "draft-card");
+            const top = element("div", "draft-top");
+            if (draft.image_urls?.[0]) {
+                const img = element("img", "draft-thumb");
+                img.src = draft.image_urls[0];
+                img.alt = "商品图";
+                top.append(img);
+            }
+            const info = element("div", "draft-info");
+            const meta = element("div", "draft-meta");
+            meta.append(element("span", "badge", draftPlatformLabels[draft.source_platform] || draft.source_platform));
+            if (draft.status === "published") meta.append(element("span", "badge sent", "已上架入库"));
+            const priceLabel = formatFen(draft.price_fen);
+            if (priceLabel) meta.append(element("span", "subtle", `拟售价 ${priceLabel}`));
+            if (draft.cost_fen !== null && draft.cost_fen !== undefined && draft.cost_fen !== draft.price_fen) {
+                meta.append(element("span", "subtle", `原价 ${formatFen(draft.cost_fen)}`));
+            }
+            meta.append(element("span", "subtle", `${draft.skus?.length || 0} 个规格`));
+            info.append(meta, element("strong", "product-title", draft.title));
+            if (draft.source_url) {
+                const link = element("a", "subtle", draft.source_url);
+                link.href = draft.source_url;
+                link.target = "_blank";
+                link.rel = "noopener";
+                info.append(link);
+            }
+            top.append(info);
+
+            const actions = element("div", "draft-actions");
+            const publishBtn = element("button", "button primary small", "一键去闲鱼上架");
+            publishBtn.type = "button";
+            publishBtn.addEventListener("click", () => {
+                window.open(`https://www.goofish.com/publish?ba_draft_id=${encodeURIComponent(draft.draft_id)}`, "_blank", "noopener");
+            });
+
+            const promoteToggle = element("button", "button small", "转正入知识库");
+            promoteToggle.type = "button";
+
+            const delBtn = element("button", "link-button danger-link", "删除");
+            delBtn.type = "button";
+            delBtn.addEventListener("click", async () => {
+                if (!window.confirm(`确定删除草稿「${draft.title}」吗？`)) return;
+                delBtn.disabled = true;
+                try {
+                    await api(`/desk/drafts/${draft.draft_id}`, "DELETE");
+                    await loadDrafts();
+                } catch (error) {
+                    if (requestSession === session) showStatus("drafts-status", errorText(error), true);
+                    delBtn.disabled = false;
+                }
+            });
+
+            const promoteBox = element("div", "draft-promote-box");
+            promoteBox.hidden = true;
+            const urlInput = document.createElement("input");
+            urlInput.type = "url";
+            urlInput.placeholder = "粘贴已上架的本店闲鱼链接 https://www.goofish.com/item?id=...";
+            urlInput.value = draft.published_url || "";
+            const confirmPromote = element("button", "button primary small", "确认转正");
+            confirmPromote.type = "button";
+            confirmPromote.addEventListener("click", async () => {
+                const publishedUrl = urlInput.value.trim();
+                if (!/^https?:\/\//i.test(publishedUrl)) {
+                    return showStatus("drafts-status", "请填写有效的本店商品链接（https://...）。", true);
+                }
+                confirmPromote.disabled = true;
+                try {
+                    const res = await api(`/desk/drafts/${draft.draft_id}/promote`, "POST", {
+                        published_url: publishedUrl,
+                        expected_version: 0,
+                    });
+                    showStatus("drafts-status", `已转正入本店知识库（V${res.product.version}）！`);
+                    await Promise.all([loadDrafts(), loadCatalog()]);
+                } catch (error) {
+                    if (requestSession === session) showStatus("drafts-status", errorText(error), true);
+                } finally {
+                    confirmPromote.disabled = false;
+                }
+            });
+            promoteBox.append(urlInput, confirmPromote);
+            promoteToggle.addEventListener("click", () => {
+                promoteBox.hidden = !promoteBox.hidden;
+            });
+
+            actions.append(publishBtn, promoteToggle, delBtn);
+            card.append(top, actions, promoteBox);
+            list.append(card);
+        }
+    } catch (error) {
+        if (requestSession === session) showStatus("drafts-status", errorText(error), true);
+    }
+}
+
+if (byId("catalog-tab-kb")) {
+    byId("catalog-tab-kb").addEventListener("click", () => switchCatalogTab("kb"));
+}
+if (byId("catalog-tab-drafts")) {
+    byId("catalog-tab-drafts").addEventListener("click", () => switchCatalogTab("drafts"));
+}
+if (byId("drafts-refresh")) {
+    byId("drafts-refresh").addEventListener("click", () => void loadDrafts());
 }
 
 async function loadCatalog() {
@@ -84,7 +227,7 @@ async function loadCatalog() {
         if (request !== catalogListRequest) return;
         const rows = page.items.map((item) => {
             const row = element("tr", catalogProductId === item.product_id ? "selected" : "");
-            const action = element("td");
+            const action = element("td", "catalog-row-actions");
             const button = element("button", "link-button", "编辑");
             button.type = "button";
             button.dataset.productId = item.product_id;
@@ -95,7 +238,51 @@ async function loadCatalog() {
                 setCatalogEditor(item);
                 byId("catalog-title").focus({preventScroll: true});
             });
-            action.append(button);
+            const moveBtn = element("button", "link-button", "移入待上架");
+            moveBtn.type = "button";
+            moveBtn.addEventListener("click", async () => {
+                if (catalogBusy) return;
+                if (!window.confirm(`把「${item.title}」移出本店知识库并放入待上架区域？`)) return;
+                moveBtn.disabled = true;
+                try {
+                    await api(`/desk/products/${item.product_id}/move-to-drafts`, "POST", {});
+                    if (catalogProductId === item.product_id) {
+                        setCatalogEditor();
+                        byId("catalog-editor").hidden = true;
+                    }
+                    await loadCatalog();
+                    showStatus("catalog-list-status", `已将「${item.title}」移入待上架区域。`);
+                    byId("catalog-list-status").hidden = false;
+                } catch (error) {
+                    if (requestSession === session) {
+                        byId("catalog-list-status").hidden = false;
+                        showStatus("catalog-list-status", errorText(error), true);
+                    }
+                    moveBtn.disabled = false;
+                }
+            });
+            const delBtn = element("button", "link-button danger-link", "删除");
+            delBtn.type = "button";
+            delBtn.addEventListener("click", async () => {
+                if (catalogBusy) return;
+                if (!window.confirm(`确定彻底删除「${item.title}」？`)) return;
+                delBtn.disabled = true;
+                try {
+                    await api(`/desk/products/${item.product_id}`, "DELETE");
+                    if (catalogProductId === item.product_id) {
+                        setCatalogEditor();
+                        byId("catalog-editor").hidden = true;
+                    }
+                    await loadCatalog();
+                } catch (error) {
+                    if (requestSession === session) {
+                        byId("catalog-list-status").hidden = false;
+                        showStatus("catalog-list-status", errorText(error), true);
+                    }
+                    delBtn.disabled = false;
+                }
+            });
+            action.append(button, moveBtn, delBtn);
             row.append(element("td", "product-title", item.title), element("td", "", item.facts.length),
                 element("td", "catalog-table-version", `V${item.version}`), action);
             return row;

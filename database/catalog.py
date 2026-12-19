@@ -142,6 +142,20 @@ def publish_product(
     )
 
 
+def delete_product(connection: Connection[DictRow], shop_id: str, product_id: UUID) -> CatalogProduct:
+    row = connection.execute(_PUBLISHED + " AND item.product_id = %s", (shop_id, product_id)).fetchone()
+    if row is None:
+        raise LookupError(f"Catalog product {product_id} not found")
+    product = _product(row)
+    connection.execute("DELETE FROM catalog_versions WHERE product_id = %s", (product_id,))
+    connection.execute(
+        "UPDATE conversation_catalog_context SET product_ids = array_remove(product_ids, %s) WHERE %s = ANY(product_ids)",
+        (product_id, product_id),
+    )
+    connection.execute("DELETE FROM catalog_products WHERE shop_id = %s AND product_id = %s", (shop_id, product_id))
+    return product
+
+
 def clear_product_context(connection: Connection[DictRow], conversation_id: UUID) -> None:
     connection.execute("DELETE FROM conversation_catalog_context WHERE conversation_id = %s", (conversation_id,))
 

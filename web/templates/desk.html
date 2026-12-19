@@ -190,12 +190,28 @@
                             <p class="feedback" id="policy-status" role="status"></p>
                         </form>
                 </section>
+                <section class="settings-panel" aria-label="本店闲鱼卖家白名单" style="margin-top:16px;">
+                    <h2 style="font-size:15px;margin-bottom:6px;">已绑定的本店闲鱼卖家</h2>
+                    <p class="subtle" style="margin-bottom:10px;">浏览器插件登录闲鱼后会自动同步绑定当前闲鱼号。仅白名单内的闲鱼商品允许进入「本店知识库」，非本店商品会强制隔离到「待上架区域」。</p>
+                    <div id="allowed-sellers-list" class="seller-list"></div>
+                    <form id="add-seller-form" class="seller-form">
+                        <input id="seller-id-input" type="text" maxlength="100" required placeholder="闲鱼卖家 ID（userId）">
+                        <input id="seller-nick-input" type="text" maxlength="100" placeholder="卖家昵称（可选）">
+                        <button type="submit" class="button small" id="add-seller-btn">绑定</button>
+                    </form>
+                    <p class="feedback" id="seller-status" role="status"></p>
+                </section>
             </section>
             <section id="catalog-view" aria-labelledby="catalog-page-heading" hidden>
                 <div class="page-title">
                     <h1 id="catalog-page-heading">商品知识库</h1>
                     <button class="button primary" type="button" id="catalog-new">新增商品</button>
                 </div>
+                <div class="catalog-tabs" role="tablist" aria-label="商品归属分区">
+                    <button class="catalog-tab" type="button" role="tab" id="catalog-tab-kb" aria-selected="true" aria-controls="catalog-kb-pane">本店知识库（AI 客服生效）</button>
+                    <button class="catalog-tab" type="button" role="tab" id="catalog-tab-drafts" aria-selected="false" aria-controls="catalog-drafts-pane">待上架区域（选品/搬品池）</button>
+                </div>
+                <div id="catalog-kb-pane" role="tabpanel" aria-labelledby="catalog-tab-kb">
                 <div class="catalog-table-panel">
                     <table class="catalog-table">
                         <thead><tr><th scope="col">商品名称</th><th scope="col">问答条数</th><th scope="col">发布版本</th><th scope="col">操作</th></tr></thead>
@@ -277,6 +293,17 @@
                     </section>
                     <p class="feedback" id="catalog-status" role="status"></p>
                 </section>
+                </div>
+                <div id="catalog-drafts-pane" role="tabpanel" aria-labelledby="catalog-tab-drafts" hidden>
+                    <div class="catalog-table-panel" style="padding:16px;">
+                        <div class="section-heading" style="margin-bottom:10px;">
+                            <p class="subtle">此处存放非本店闲鱼 / 1688 / 淘宝商品草稿，AI 客服不会检索此区域。</p>
+                            <button class="button small" type="button" id="drafts-refresh">刷新</button>
+                        </div>
+                        <p class="feedback" id="drafts-status" role="status"></p>
+                        <div id="drafts-list" class="draft-list"></div>
+                    </div>
+                </div>
             </section>
             <template id="catalog-fact-template">
                 <div class="catalog-fact">

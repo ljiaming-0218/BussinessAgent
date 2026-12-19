@@ -604,14 +604,48 @@
     return parseMtopItemPayload(payload, expectedItemId);
   }
 
+  function extractLoggedInXianyuUser(payload) {
+    if (!payload || typeof payload !== "object") return null;
+    const data = payload.data && typeof payload.data === "object" ? payload.data : payload;
+    // Case 1: Item detail response where host confirms current viewer owns this item.
+    const itemDO = data.itemDO || data.itemInfo || payload.itemDO;
+    const sellerDO = data.sellerDO || data.sellerInfo || payload.sellerDO;
+    if (itemDO && sellerDO && (itemDO.isOwner === true || data.isOwner === true || sellerDO.isSelf === true)) {
+      const sid = sellerDO.sellerId ?? sellerDO.userId ?? itemDO.sellerId ?? itemDO.userId;
+      if (sid !== undefined && sid !== null && String(sid).trim()) {
+        return {
+          sellerId: String(sid).trim(),
+          sellerNick: cleanText(sellerDO.nick || sellerDO.userNick || sellerDO.uniqueName || "") || "",
+        };
+      }
+    }
+    // Case 2: MTOP user profile endpoints (mtop.taobao.idle.pc.user.* / idle.user.*).
+    const candidates = [data.userInfo, data.userProfile, data.userDO, data.baseInfo, data];
+    for (const obj of candidates) {
+      if (!obj || typeof obj !== "object") continue;
+      if (obj.itemDO || obj.sellerDO) continue;
+      const uid = obj.userId ?? obj.unb ?? obj.idleUserId ?? obj.accountId;
+      const nick = cleanText(obj.nick || obj.userNick || obj.uniqueName || obj.displayName || "");
+      const hasProfileSignal =
+        Boolean(nick) &&
+        Boolean(obj.avatar || obj.headImg || obj.userRegDay || obj.idleUserId || obj.displayName || obj.isLogin);
+      if (uid !== undefined && uid !== null && String(uid).trim() && /^\d+$/.test(String(uid).trim()) && hasProfileSignal) {
+        return { sellerId: String(uid).trim(), sellerNick: nick };
+      }
+    }
+    return null;
+  }
+
   function isOwnShopSeller(seller, allowedSellers) {
     if (!Array.isArray(allowedSellers) || allowedSellers.length === 0) return false;
-    const sid = seller?.sellerId ? String(seller.sellerId).trim() : "";
-    const snick = cleanText(seller?.sellerNick || "").toLowerCase();
+    const sid = String(seller?.sellerId ?? seller?.seller_id ?? "").trim();
+    const snick = cleanText(seller?.sellerNick ?? seller?.seller_nick ?? "").toLowerCase();
     for (const entry of allowedSellers) {
       if (!entry || typeof entry !== "object") continue;
-      if (sid && entry.sellerId && String(entry.sellerId).trim() === sid) return true;
-      if (!sid && snick && entry.sellerNick && cleanText(entry.sellerNick).toLowerCase() === snick) return true;
+      const entryId = String(entry.sellerId ?? entry.seller_id ?? "").trim();
+      const entryNick = cleanText(entry.sellerNick ?? entry.seller_nick ?? "").toLowerCase();
+      if (sid && entryId && entryId === sid) return true;
+      if (!sid && snick && entryNick && entryNick === snick) return true;
     }
     return false;
   }
@@ -749,6 +783,7 @@
     parse1688Payload,
     parseTaobaoPayload,
     parseAnyPlatformPayload,
+    extractLoggedInXianyuUser,
     isOwnShopSeller,
     applyPriceMarkup,
     composeDescriptionText,

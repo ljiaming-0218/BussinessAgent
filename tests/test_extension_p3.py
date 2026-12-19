@@ -388,3 +388,69 @@ console.log(JSON.stringify(draftPayload));
     assert validated.price_fen == 1500
     assert len(validated.skus) == 2
     assert validated.skus[1].price_fen == 2250
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required for JS auto-bind parser checks")
+def test_extension_extract_logged_in_user_and_snake_case_whitelist() -> None:
+    script = r"""
+const assert = require("assert");
+const p = require("./extension/shared/product-parser.js");
+
+// 1. Owner flag on item detail payload
+const ownerItem = {
+  data: {
+    itemDO: { itemId: "123", isOwner: true },
+    sellerDO: { sellerId: "22112233", nick: "我自己的店" },
+  },
+};
+assert.deepStrictEqual(p.extractLoggedInXianyuUser(ownerItem), {
+  sellerId: "22112233",
+  sellerNick: "我自己的店",
+});
+
+// 2. Non-owner item detail must NOT auto-bind
+const otherItem = {
+  data: {
+    itemDO: { itemId: "456", isOwner: false },
+    sellerDO: { sellerId: "99887766", nick: "同行卖家" },
+  },
+};
+assert.strictEqual(p.extractLoggedInXianyuUser(otherItem), null);
+
+// 3. MTOP user profile response
+const userProfile = {
+  data: {
+    userId: "33445566",
+    userNick: "闲鱼店主A",
+    avatar: "https://img.alicdn.com/avatar.jpg",
+  },
+};
+assert.deepStrictEqual(p.extractLoggedInXianyuUser(userProfile), {
+  sellerId: "33445566",
+  sellerNick: "闲鱼店主A",
+});
+
+// 4. isOwnShopSeller accepts backend snake_case and extension camelCase
+assert.strictEqual(
+  p.isOwnShopSeller({ sellerId: "22112233" }, [{ seller_id: "22112233", seller_nick: "我的店" }]),
+  true,
+);
+assert.strictEqual(
+  p.isOwnShopSeller({ seller_id: "33445566" }, [{ sellerId: "33445566", sellerNick: "A" }]),
+  true,
+);
+assert.strictEqual(
+  p.isOwnShopSeller({ sellerId: "99999999" }, [{ seller_id: "22112233", seller_nick: "我的店" }]),
+  false,
+);
+console.log("AUTO_BIND_OK");
+"""
+    proc = subprocess.run(
+        ["node", "-e", script],
+        cwd=str(EXT_DIR.parent),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "AUTO_BIND_OK" in proc.stdout

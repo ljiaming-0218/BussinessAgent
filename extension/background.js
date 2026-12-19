@@ -102,6 +102,37 @@ async function handleInboundAndFetchCopilot(payload) {
   return { ok: true, conversationId, copilot: copilot.data };
 }
 
+function normalizeAllowedSellers(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const sellerId = String(item.sellerId ?? item.seller_id ?? "").trim();
+    const sellerNick = String(item.sellerNick ?? item.seller_nick ?? "").trim();
+    const key = sellerId || `nick:${sellerNick.toLowerCase()}`;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ sellerId, sellerNick: sellerNick || sellerId });
+  }
+  return out;
+}
+
+function toBackendAllowedSellers(list) {
+  return normalizeAllowedSellers(list)
+    .filter((entry) => entry.sellerId)
+    .map((entry) => ({ seller_id: entry.sellerId, seller_nick: entry.sellerNick || "" }));
+}
+
+async function syncAllowedSellersFromServer(serverSettings = null) {
+  const settingsData = serverSettings || (await apiRequest("/api/v1/desk/settings"))?.data;
+  if (!settingsData || !Array.isArray(settingsData.allowed_sellers)) {
+    return loadConfig();
+  }
+  const normalized = normalizeAllowedSellers(settingsData.allowed_sellers);
+  return saveConfig({ allowedSellers: normalized });
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     switch (message?.type) {
@@ -121,7 +152,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         const settings = await apiRequest("/api/v1/desk/settings");
+        if (settings.ok && settings.data) {
+          await syncAllowedSellersFromServer(settings.data);
+        }
         sendResponse({ ok: true, profile: me.data, settings: settings.ok ? settings.data : null });
+        return;
+      }
+      case "BA_SYNC_ALLOWED_SELLERS": {
+        const config = await syncAllowedSellersFromServer();
+        sendResponse({ ok: true, config });
         return;
       }
       case "BA_LOGIN": {
@@ -216,6 +255,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse(await apiRequest("/api/v1/desk/products", { method: "POST", body: message.payload }));
         return;
       }
+      case "BA_AUTO_BIND_SELLER":
       case "BA_ADD_ALLOWED_SELLER": {
         const { sellerId, sellerNick } = message.payload || {};
         const sid = sellerId ? String(sellerId).trim() : "";
@@ -225,11 +265,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         }
         const current = await loadConfig();
-        const existing = Array.isArray(current.allowedSellers) ? current.allowedSellers : [];
+        const existing = normalizeAllowedSellers(current.allowedSellers);
         const dup = existing.some(
           (entry) => (sid && entry.sellerId === sid) || (!sid && snick && entry.sellerNick === snick),
         );
-        const nextList = dup ? existing : [...existing, { sellerId: sid, sellerNick: snick || sid }];
+        let nextList = dup ? existing : [...existing, { sellerId: sid, sellerNick: snick || sid }];
+        if (sid) {
+          const remote = await apiRequest("/api/v1/desk/settings/sellers", {
+            method: "POST",
+            body: { seller_id: sid, seller_nick: snick },
+          });
+          if (remote.ok && Array.isArray(remote.data?.allowed_sellers)) {
+            nextList = normalizeAllowedSellers(remote.data.allowed_sellers);
+          }
+        }
         const config = await saveConfig({ allowedSellers: nextList });
         sendResponse({ ok: true, config });
         return;
@@ -237,10 +286,18 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case "BA_REMOVE_ALLOWED_SELLER": {
         const { sellerId, sellerNick } = message.payload || {};
         const current = await loadConfig();
-        const nextList = (current.allowedSellers || []).filter(
+        const nextList = normalizeAllowedSellers(current.allowedSellers).filter(
           (entry) => !(entry.sellerId === (sellerId || "") && entry.sellerNick === (sellerNick || "")),
         );
-        const config = await saveConfig({ allowedSellers: nextList });
+        const backendList = toBackendAllowedSellers(nextList);
+        const remote = await apiRequest("/api/v1/desk/settings/sellers", {
+          method: "PUT",
+          body: { sellers: backendList },
+        });
+        const finalList = remote.ok && Array.isArray(remote.data?.allowed_sellers)
+          ? normalizeAllowedSellers(remote.data.allowed_sellers)
+          : nextList;
+        const config = await saveConfig({ allowedSellers: finalList });
         sendResponse({ ok: true, config });
         return;
       }

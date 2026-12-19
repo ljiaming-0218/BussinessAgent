@@ -206,9 +206,17 @@ class CatalogDraft(CatalogSource):
         return self
 
 
+class AllowedSeller(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seller_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\x00]+$")]
+    seller_nick: Annotated[str, StringConstraints(strip_whitespace=True, max_length=100, pattern=r"^[^\x00]*$")] = ""
+
+
 class CatalogPublish(CatalogDraft):
     facts: Annotated[list[CatalogFact], Field(min_length=1, max_length=20)]
     expected_version: Annotated[int, Field(strict=True, ge=0, le=9223372036854775807)]
+    seller_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100, pattern=r"^[^\x00]+$")] | None = None
 
 
 class CatalogProduct(CatalogDraft):

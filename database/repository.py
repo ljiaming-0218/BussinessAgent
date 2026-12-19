@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from psycopg import Connection
 from psycopg.rows import DictRow, dict_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from agent.retrieval import KnowledgeEntry
@@ -17,6 +18,8 @@ from schemas.catalog import CatalogFact, CatalogProduct, CatalogPublish, Catalog
 from schemas.conversations import OrderLookupRequest
 from schemas.copilot import CopilotSuggestionItem, ItemCardPayload, OperationMode
 from schemas.drafts import (
+    DraftPlatform,
+    DraftSKU,
     DraftStatus,
     ListingDraftCreate,
     ListingDraftItem,
@@ -411,6 +414,7 @@ class ConversationRepository:
                     shop_id TEXT PRIMARY KEY,
                     auto_reply BOOLEAN NOT NULL DEFAULT true
                 );
+                ALTER TABLE shop_settings ADD COLUMN IF NOT EXISTS allowed_sellers JSONB NOT NULL DEFAULT '[]'::jsonb;
                 INSERT INTO shop_settings (shop_id) VALUES ('demo-shop'), ('demo-shop-b')
                 ON CONFLICT (shop_id) DO NOTHING;
                 CREATE INDEX IF NOT EXISTS conversation_customers_by_shop
@@ -1042,15 +1046,103 @@ class ConversationRepository:
             return [catalog.publish_product(connection, shop_id, agent_id, draft)
                     for draft in sorted(drafts, key=lambda item: item.product_key)]
 
+    def delete_catalog_product(self, shop_id: str, product_id: UUID) -> CatalogProduct:
+        with self._connect() as connection:
+            return catalog.delete_product(connection, shop_id, product_id)
+
+    def move_catalog_product_to_drafts(self, shop_id: str, agent_id: str, product_id: UUID) -> ListingDraftItem:
+        with self._connect() as connection:
+            product = catalog.delete_product(connection, shop_id, product_id)
+            host = (product.source_url.host or "").lower()
+            platform: DraftPlatform = "other"
+            if "goofish.com" in host or host == "2.taobao.com":
+                platform = "goofish"
+            elif "1688.com" in host:
+                platform = "1688"
+            elif "tmall.com" in host:
+                platform = "tmall"
+            elif "taobao.com" in host:
+                platform = "taobao"
+            draft_skus = [
+                DraftSKU(sku_id=s.sku_id, name=s.name, cost_fen=s.price_fen, price_fen=s.price_fen)
+                for s in product.skus
+            ]
+            sku_prices = [s.price_fen for s in product.skus if s.price_fen is not None]
+            base_price = min(sku_prices) if sku_prices else None
+            description = product.source_text or "\n".join(fact.text for fact in product.facts)[:2000]
+            create_payload = ListingDraftCreate(
+                source_platform=platform,
+                source_url=product.source_url,
+                title=product.title,
+                description=description,
+                cost_fen=base_price,
+                price_fen=base_price,
+                image_urls=[],
+                skus=draft_skus,
+            )
+            return drafts.create_draft(connection, shop_id, agent_id, create_payload)
+
     def read_desk_settings(self, shop_id: str) -> DictRow:
         with self._connect() as connection:
             return connection.execute(
-                """SELECT setting.auto_reply, policy.content AS return_policy, policy.version AS policy_version
+                """SELECT setting.auto_reply,
+                          COALESCE(setting.allowed_sellers, '[]'::jsonb) AS allowed_sellers,
+                          policy.content AS return_policy,
+                          policy.version AS policy_version
                    FROM shop_settings setting LEFT JOIN shop_policies policy
                        ON policy.shop_id = setting.shop_id AND policy.policy_key = 'return'
                    WHERE setting.shop_id = %s""",
                 (shop_id,),
             ).fetchone()
+
+    def update_shop_allowed_sellers(self, shop_id: str, sellers: list[dict[str, str]]) -> list[dict[str, str]]:
+        deduped: dict[str, dict[str, str]] = {}
+        for item in sellers:
+            sid = str(item.get("seller_id", "")).strip()
+            if not sid:
+                continue
+            nick = str(item.get("seller_nick", "")).strip()
+            if sid not in deduped or (nick and not deduped[sid]["seller_nick"]):
+                deduped[sid] = {"seller_id": sid, "seller_nick": nick}
+        normalized = list(deduped.values())
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO shop_settings (shop_id, allowed_sellers) VALUES (%s, %s) "
+                "ON CONFLICT (shop_id) DO UPDATE SET allowed_sellers = EXCLUDED.allowed_sellers",
+                (shop_id, Jsonb(normalized)),
+            )
+        return normalized
+
+    def add_shop_allowed_seller(self, shop_id: str, seller_id: str, seller_nick: str = "") -> list[dict[str, str]]:
+        sid = seller_id.strip()
+        nick = seller_nick.strip()
+        if not sid:
+            return []
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(allowed_sellers, '[]'::jsonb) AS allowed_sellers FROM shop_settings WHERE shop_id = %s FOR UPDATE",
+                (shop_id,),
+            ).fetchone()
+            current: list[dict[str, str]] = list(row["allowed_sellers"]) if row and row["allowed_sellers"] else []
+            updated = False
+            found = False
+            for entry in current:
+                if str(entry.get("seller_id", "")).strip() == sid:
+                    found = True
+                    if nick and not str(entry.get("seller_nick", "")).strip():
+                        entry["seller_nick"] = nick
+                        updated = True
+                    break
+            if not found:
+                current.append({"seller_id": sid, "seller_nick": nick})
+                updated = True
+            if row is None or updated:
+                connection.execute(
+                    "INSERT INTO shop_settings (shop_id, allowed_sellers) VALUES (%s, %s) "
+                    "ON CONFLICT (shop_id) DO UPDATE SET allowed_sellers = EXCLUDED.allowed_sellers",
+                    (shop_id, Jsonb(current)),
+                )
+            return current
 
     def set_shop_auto_reply(self, shop_id: str, enabled: bool) -> None:
         with self._connect() as connection:

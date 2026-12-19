@@ -163,6 +163,7 @@ async function enterWorkspace(profile = null) {
     const staffName = byId("staff-name");
     if (staffName) staffName.textContent = profile?.display_name || settings.agent_id;
     byId("auto-reply").checked = settings.auto_reply;
+    renderAllowedSellers(settings.allowed_sellers || []);
     setPolicy(settings);
     byId("login-panel").hidden = true;
     byId("session").hidden = false;
@@ -564,3 +565,57 @@ byId("load-policy").addEventListener("click", async (event) => {
         if (requestSession === session) button.disabled = false;
     }
 });
+
+function renderAllowedSellers(sellers) {
+    const container = byId("allowed-sellers-list");
+    if (!container) return;
+    container.replaceChildren();
+    if (!sellers.length) {
+        container.append(element("p", "subtle", "暂未绑定闲鱼号。在浏览器登录闲鱼并打开任意闲鱼页，插件会自动绑定。"));
+        return;
+    }
+    for (const seller of sellers) {
+        const chip = element("div", "seller-chip");
+        const label = seller.seller_nick ? `${seller.seller_nick} (${seller.seller_id})` : seller.seller_id;
+        chip.append(element("span", "", label));
+        const removeBtn = element("button", "link-button danger-link", "移除");
+        removeBtn.type = "button";
+        removeBtn.addEventListener("click", async () => {
+            const nextList = (settings?.allowed_sellers || []).filter((s) => s.seller_id !== seller.seller_id);
+            removeBtn.disabled = true;
+            try {
+                const res = await api("/desk/settings/sellers", "PUT", {sellers: nextList});
+                settings.allowed_sellers = res.allowed_sellers;
+                renderAllowedSellers(settings.allowed_sellers);
+                showStatus("seller-status", `已移除卖家 ${label}。`);
+            } catch (error) {
+                showStatus("seller-status", errorText(error), true);
+                removeBtn.disabled = false;
+            }
+        });
+        chip.append(removeBtn);
+        container.append(chip);
+    }
+}
+
+if (byId("add-seller-form")) {
+    byId("add-seller-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const sellerId = byId("seller-id-input").value.trim();
+        const sellerNick = byId("seller-nick-input").value.trim();
+        if (!sellerId) return;
+        byId("add-seller-btn").disabled = true;
+        try {
+            const res = await api("/desk/settings/sellers", "POST", {seller_id: sellerId, seller_nick: sellerNick});
+            settings.allowed_sellers = res.allowed_sellers;
+            renderAllowedSellers(settings.allowed_sellers);
+            byId("seller-id-input").value = "";
+            byId("seller-nick-input").value = "";
+            showStatus("seller-status", "已绑定本店卖家。");
+        } catch (error) {
+            showStatus("seller-status", errorText(error), true);
+        } finally {
+            byId("add-seller-btn").disabled = false;
+        }
+    });
+}

@@ -11,7 +11,8 @@ from agent.graph import AgentLimits
 from agent.model_client import ModelConfigurationError, OpenAICompatibleModel
 from database.catalog import CatalogVersionConflictError
 from database.repository import ConversationNotFoundError, PolicyVersionConflictError, ReceptionMode
-from schemas.catalog import CatalogFact, CatalogFAQRequest, CatalogProduct, CatalogPublish
+from schemas.catalog import AllowedSeller, CatalogFact, CatalogFAQRequest, CatalogProduct, CatalogPublish
+from schemas.drafts import ListingDraftItem
 from schemas.messages import DeliveryStatus, MessageSource
 from server.staff import DemoStaff, require_demo_staff
 
@@ -73,6 +74,17 @@ class DeskSettings(BaseModel):
     auto_reply: bool
     return_policy: str | None
     policy_version: int | None
+    allowed_sellers: list[AllowedSeller] = Field(default_factory=list)
+
+
+class AllowedSellersUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sellers: Annotated[list[AllowedSeller], Field(max_length=20)]
+
+
+class AllowedSellersResponse(BaseModel):
+    allowed_sellers: list[AllowedSeller]
 
 
 class DeskOverview(BaseModel):
@@ -105,6 +117,33 @@ async def get_desk_settings(request: Request, staff: Staff) -> DeskSettings:
         if cache is not None:
             await cache.set_desk_settings(staff.shop_id, settings)
     return DeskSettings(shop_id=staff.shop_id, agent_id=staff.agent_id, **settings)
+
+
+@router.put("/desk/settings/sellers")
+async def replace_allowed_sellers(payload: AllowedSellersUpdate, request: Request, staff: Staff) -> AllowedSellersResponse:
+    saved = await run_in_threadpool(
+        request.app.state.conversation_repository.update_shop_allowed_sellers,
+        staff.shop_id,
+        [s.model_dump() for s in payload.sellers],
+    )
+    cache = getattr(request.app.state, "redis_cache", None)
+    if cache is not None:
+        await cache.invalidate_desk_settings(staff.shop_id)
+    return AllowedSellersResponse(allowed_sellers=saved)
+
+
+@router.post("/desk/settings/sellers")
+async def add_allowed_seller(payload: AllowedSeller, request: Request, staff: Staff) -> AllowedSellersResponse:
+    saved = await run_in_threadpool(
+        request.app.state.conversation_repository.add_shop_allowed_seller,
+        staff.shop_id,
+        payload.seller_id,
+        payload.seller_nick,
+    )
+    cache = getattr(request.app.state, "redis_cache", None)
+    if cache is not None:
+        await cache.invalidate_desk_settings(staff.shop_id)
+    return AllowedSellersResponse(allowed_sellers=saved)
 
 
 @router.get("/desk/overview")
@@ -205,9 +244,38 @@ async def draft_catalog_faq(payload: CatalogFAQRequest, staff: Staff) -> Catalog
 
 @router.post("/desk/products")
 def publish_catalog(payload: CatalogPublish, request: Request, staff: Staff) -> CatalogProduct:
+    if payload.seller_id is not None:
+        settings = request.app.state.conversation_repository.read_desk_settings(staff.shop_id)
+        allowed = settings.get("allowed_sellers") or []
+        if allowed:
+            allowed_ids = {str(s.get("seller_id", "")).strip() for s in allowed}
+            if payload.seller_id not in allowed_ids:
+                raise HTTPException(
+                    status_code=403,
+                    detail="非本店卖家商品，请存入「待上架区域」后再上架。",
+                )
     try:
         return request.app.state.conversation_repository.publish_catalog_product(staff.shop_id, staff.agent_id, payload)
     except CatalogVersionConflictError as error:
         raise HTTPException(status_code=409, detail="Product knowledge version changed") from error
     except ValidationError as error:
         raise HTTPException(status_code=422, detail="SKU 与交易规则不一致，请核对 SKU 编号和议价价格。") from error
+
+
+@router.delete("/desk/products/{product_id}")
+def delete_catalog_product(product_id: UUID, request: Request, staff: Staff) -> dict[str, bool]:
+    try:
+        request.app.state.conversation_repository.delete_catalog_product(staff.shop_id, product_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail="Product not found") from error
+    return {"deleted": True}
+
+
+@router.post("/desk/products/{product_id}/move-to-drafts")
+def move_catalog_product_to_drafts(product_id: UUID, request: Request, staff: Staff) -> ListingDraftItem:
+    try:
+        return request.app.state.conversation_repository.move_catalog_product_to_drafts(
+            staff.shop_id, staff.agent_id, product_id,
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail="Product not found") from error

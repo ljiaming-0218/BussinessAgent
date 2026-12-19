@@ -7,6 +7,7 @@
   const Parser = window.BussinessAgentProductParser;
   const apiItemCacheById = new Map();
   let extConfig = { allowedSellers: [], defaultMarkupMode: "none", defaultMarkupValue: "" };
+  const autoBoundSellerIds = new Set();
 
   const PLATFORM_LABELS = {
     goofish: "闲鱼",
@@ -37,6 +38,11 @@
 
   async function refreshExtensionConfig() {
     try {
+      const synced = await chrome.runtime.sendMessage({ type: "BA_SYNC_ALLOWED_SELLERS" });
+      if (synced?.ok && synced.config) {
+        extConfig = synced.config;
+        return;
+      }
       const res = await chrome.runtime.sendMessage({ type: "BA_GET_CONFIG" });
       if (res?.ok && res.config) extConfig = res.config;
     } catch {
@@ -44,10 +50,53 @@
     }
   }
 
+  async function tryAutoBindSeller(seller) {
+    if (currentPlatform() !== "goofish") return;
+    const sid = seller?.sellerId ? String(seller.sellerId).trim() : "";
+    const snick = seller?.sellerNick ? String(seller.sellerNick).trim() : "";
+    if (!sid || autoBoundSellerIds.has(sid)) return;
+    if (Parser.isOwnShopSeller({ sellerId: sid, sellerNick: snick }, extConfig.allowedSellers)) {
+      autoBoundSellerIds.add(sid);
+      return;
+    }
+    autoBoundSellerIds.add(sid);
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: "BA_AUTO_BIND_SELLER",
+        payload: { sellerId: sid, sellerNick: snick },
+      });
+      if (res?.ok && res.config) {
+        extConfig = res.config;
+        if (captured) renderOwnershipGate();
+      }
+    } catch {
+      // Ignore background errors during silent auto-bind.
+    }
+  }
+
+  function detectLoggedInUserFromDom() {
+    if (currentPlatform() !== "goofish") return null;
+    const headerLink = document.querySelector(
+      'header a[href*="personal?userId="], [class*="header" i] a[href*="userId="], nav a[href*="personal?userId="]',
+    );
+    if (!headerLink) return null;
+    const href = headerLink.getAttribute("href") || "";
+    const match = href.match(/userId=(\d+)/);
+    if (!match) return null;
+    return {
+      sellerId: match[1],
+      sellerNick: Parser.cleanText(headerLink.textContent || "").slice(0, 40),
+    };
+  }
+
   // Listen to MAIN-world network-hook for Xianyu / 1688 / Taobao / Tmall detail JSON
   window.addEventListener("message", (event) => {
     if (event.origin !== window.location.origin) return;
     if (event.data?.source !== "ba-xianyu-net") return;
+    if (currentPlatform() === "goofish") {
+      const loggedIn = Parser.extractLoggedInXianyuUser(event.data.data);
+      if (loggedIn) void tryAutoBindSeller(loggedIn);
+    }
     const expectedId = Parser.extractItemIdFromUrl(window.location.href);
     const parsed = Parser.parseAnyPlatformPayload(event.data.data, {
       url: window.location.href,
@@ -613,6 +662,8 @@
 
   async function populateCapturePanel() {
     await refreshExtensionConfig();
+    const domLoggedIn = detectLoggedInUserFromDom();
+    if (domLoggedIn) await tryAutoBindSeller(domLoggedIn);
     captured = extractProductFromPage();
     visionResult = null;
     $("ba-panel-title").textContent = `${PLATFORM_LABELS[captured.sourcePlatform] || "商品"}采集与建库`;
@@ -761,6 +812,7 @@
     const mergedSkus = Parser.mergeCatalogSkus(visionResult.draft.skus, captured?.skus);
     const publishPayload = {
       source_url: visionResult.draft.source_url,
+      seller_id: captured?.sellerId || null,
       title: $("ba-title").value.trim() || visionResult.draft.title,
       source_text: $("ba-desc").value.trim(),
       facts: visionResult.draft.facts,
@@ -788,6 +840,7 @@
       type: "BA_PUBLISH_PRODUCT",
       payload: {
         source_url: captured.sourceUrl,
+        seller_id: captured.sellerId || null,
         title,
         source_text: desc,
         facts,
