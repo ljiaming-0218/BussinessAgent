@@ -210,7 +210,7 @@ def test_redis_outage_gracefully_degrades_to_pg() -> None:
 
 def test_real_docker_redis_lua_rate_limit_and_cache_smoke() -> None:
     """Real Redis smoke test verifying Lua EVAL atomicity, TTL healing, and Cache-Aside."""
-    redis_url = os.getenv("BUSSINESS_AGENT_REDIS_URL", "redis://127.0.0.1:6379/0").strip()
+    redis_url = os.getenv("BUSSINESS_AGENT_REDIS_URL", "redis://127.0.0.1:56379/0").strip()
     if not redis_url:
         pytest.skip("BUSSINESS_AGENT_REDIS_URL is empty")
 
